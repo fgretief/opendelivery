@@ -1,0 +1,50 @@
+# VUnit / simulator output
+vunit_out*/
+*.wlf
+*.vcd
+*.ghw
+*.fst
+*.vstf
+*.ucdb
+wlft*
+transcript
+modelsim.ini
+work-obj*.cf
+e~*.o
+
+# UVVM writes these into the directory it was started from
+UVVM_Alert.txt
+UVVM_Log.txt
+
+# Editor and tool temps. *.dtmp is a draw.io lock file.
+*.dtmp
+*.tmp
+*.bak
+*~
+
+# CMake build trees, including sw/fds/build
+build/
+build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+Testing/
+
+# Yocto, when the build directory is this checkout
+/tmp/
+/tmp-*/
+/cache/
+/sstate-cache/
+bitbake-cookerdaemon.log
+bitbake.lock
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.venv/
+.vscode/
