@@ -15,6 +15,7 @@
 #include "sender2.h"
 
 #include "checksum.h"
+#include "indicate.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -67,6 +68,11 @@ struct cfdp_sender2 {
 	uint8_t dest_name[256];
 	size_t source_len;
 	size_t dest_len;
+	struct cfdp_tlv tlvs[4];
+	uint8_t tlv_mem[512];
+	size_t tlv_count;
+	struct cfdp_indications *indications;
+	int need_transaction;
 };
 
 static int copy_name(uint8_t *dst, size_t *len, const char *src)
@@ -90,7 +96,7 @@ int cfdp_sender2_new(struct cfdp_sender2 **out, const struct cfdp_sender2_cfg *c
 	struct cfdp_sender2 *sender;
 
 	if (out == NULL || cfg == NULL || cfg->transport == NULL || cfg->transport->ops == NULL ||
-	    cfg->fd < 0) {
+	    (cfg->fd < 0 && cfg->file_size != 0)) {
 		return -1;
 	}
 	if (cfg->tx.protocol == CFDP_PROTOCOL_V1 && cfg->file_size > 0xffffffffu) {
@@ -126,9 +132,39 @@ int cfdp_sender2_new(struct cfdp_sender2 **out, const struct cfdp_sender2_cfg *c
 		errno = EINVAL;
 		return -1;
 	}
+	if (cfg->tlv_count > 4 || (cfg->tlv_count > 0 && cfg->tlvs == NULL)) {
+		free(sender);
+		errno = EINVAL;
+		return -1;
+	}
+	{
+		size_t at = 0;
+		size_t i;
+
+		for (i = 0; i < cfg->tlv_count; i++) {
+			if (at + cfg->tlvs[i].len > sizeof(sender->tlv_mem) ||
+			    (cfg->tlvs[i].len > 0 && cfg->tlvs[i].value == NULL)) {
+				free(sender);
+				errno = EINVAL;
+				return -1;
+			}
+			sender->tlvs[i].type = cfg->tlvs[i].type;
+			sender->tlvs[i].len = cfg->tlvs[i].len;
+			sender->tlvs[i].value = sender->tlv_mem + at;
+			if (cfg->tlvs[i].len > 0) {
+				memcpy(sender->tlv_mem + at, cfg->tlvs[i].value, cfg->tlvs[i].len);
+			}
+			at += cfg->tlvs[i].len;
+		}
+		sender->tlv_count = cfg->tlv_count;
+	}
 	cfdp_modular_reset(&sender->modular);
 	cfdp_crc32c_reset(&sender->crc32c);
-	(void)posix_fadvise(cfg->fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+	sender->indications = cfg->indications;
+	sender->need_transaction = 1;
+	if (cfg->fd >= 0) {
+		(void)posix_fadvise(cfg->fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+	}
 	*out = sender;
 	return 0;
 }
@@ -213,10 +249,36 @@ uint64_t cfdp_sender2_deadline(const struct cfdp_sender2 *sender)
 	return soon;
 }
 
+static void raise2(struct cfdp_sender2 *sender, int type, uint64_t offset, int condition, int success,
+		   const char *carrier)
+{
+	cfdp_raise(sender->indications, type, sender->tx.source, sender->tx.sequence, sender->tx.dest, offset,
+		   sender->file_size, condition, success, CFDP_IND_TO_PEER, 2,
+		   (const char *)sender->source_name, (const char *)sender->dest_name, carrier);
+}
+
 static int fail(struct cfdp_sender2 *sender)
 {
+	if (sender->phase != PH_FAIL && sender->phase != PH_DONE) {
+		sender->phase = PH_FAIL;
+		sender->ack_deadline = 0;
+		raise2(sender, CFDP_IND_TRANSACTION_FINISHED, sender->offset, CFDP_COND_NO_ERROR, 0, "");
+	}
+	return -1;
+}
+
+static int fail_cond(struct cfdp_sender2 *sender, int timer, int condition)
+{
+	if (sender->phase == PH_FAIL || sender->phase == PH_DONE) {
+		return -1;
+	}
 	sender->phase = PH_FAIL;
 	sender->ack_deadline = 0;
+	if (timer != 0) {
+		raise2(sender, timer, sender->offset, condition, 0, "");
+	}
+	raise2(sender, CFDP_IND_FAULT, sender->offset, condition, 0, "");
+	raise2(sender, CFDP_IND_TRANSACTION_FINISHED, sender->offset, condition, 0, "");
 	return -1;
 }
 
@@ -367,9 +429,9 @@ static int step_meta(struct cfdp_sender2 *sender, uint64_t now_ms)
 	int rc;
 
 	sender->tx.direction = CFDP_DIR_TO_RECEIVER;
-	n = cfdp_encode_metadata(&sender->tx, (uint8_t)sender->checksum, 1, sender->file_size,
-				 sender->source_name, sender->source_len, sender->dest_name, sender->dest_len,
-				 buf, sizeof(buf));
+	n = cfdp_encode_metadata_tlvs(&sender->tx, (uint8_t)sender->checksum, 1, sender->file_size,
+				      sender->source_name, sender->source_len, sender->dest_name, sender->dest_len,
+				      sender->tlv_count ? sender->tlvs : NULL, sender->tlv_count, buf, sizeof(buf));
 	if (n < 0) {
 		return fail(sender);
 	}
@@ -379,6 +441,7 @@ static int step_meta(struct cfdp_sender2 *sender, uint64_t now_ms)
 	}
 	touch(sender, now_ms);
 	sender->phase = sender->file_size == 0 ? PH_EOF : PH_DATA;
+	raise2(sender, CFDP_IND_METADATA_SENT, sender->offset, CFDP_COND_NO_ERROR, 0, CFDP_IND_CARRIER_METADATA);
 	return CFDP_STEP_AGAIN;
 }
 
@@ -404,7 +467,12 @@ static int step_data(struct cfdp_sender2 *sender, uint64_t now_ms)
 	if (rc != CFDP_OK) {
 		return rc;
 	}
-	sender->offset += n;
+	{
+		uint64_t at = sender->offset;
+
+		sender->offset += n;
+		raise2(sender, CFDP_IND_FILE_SEGMENT_SENT, at, CFDP_COND_NO_ERROR, 0, "");
+	}
 	if (sender->offset >= sender->file_size) {
 		sender->phase = PH_EOF;
 	}
@@ -421,6 +489,7 @@ static int step_eof(struct cfdp_sender2 *sender, uint64_t now_ms)
 		return rc;
 	}
 	sender->phase = PH_WAIT;
+	raise2(sender, CFDP_IND_EOF_SENT, sender->offset, CFDP_COND_NO_ERROR, 0, CFDP_IND_CARRIER_EOF);
 	return CFDP_STEP_WAIT;
 }
 
@@ -449,7 +518,12 @@ static int step_retransmit(struct cfdp_sender2 *sender, uint64_t now_ms)
 	if (rc != CFDP_OK) {
 		return rc;
 	}
-	ext->start += n;
+	{
+		uint64_t at = ext->start;
+
+		ext->start += n;
+		raise2(sender, CFDP_IND_FILE_SEGMENT_SENT, at, CFDP_COND_NO_ERROR, 0, "");
+	}
 	if (ext->start >= ext->end) {
 		memmove(sender->queue, sender->queue + 1, (sender->queue_n - 1) * sizeof(*sender->queue));
 		sender->queue_n--;
@@ -478,6 +552,11 @@ static int step_ack_fin(struct cfdp_sender2 *sender, uint64_t now_ms)
 	sender->ack_deadline = 0;
 	touch(sender, now_ms);
 	sender->phase = sender->fin_condition == CFDP_COND_NO_ERROR ? PH_DONE : PH_FAIL;
+	if (sender->phase != PH_DONE) {
+		raise2(sender, CFDP_IND_FAULT, sender->offset, sender->fin_condition, 0, "");
+	}
+	raise2(sender, CFDP_IND_TRANSACTION_FINISHED, sender->offset, sender->fin_condition,
+	       sender->phase == PH_DONE, "");
 	return sender->phase == PH_DONE ? CFDP_STEP_DONE : -1;
 }
 
@@ -490,8 +569,9 @@ static int step_wait(struct cfdp_sender2 *sender, uint64_t now_ms)
 		return step_retransmit(sender, now_ms);
 	}
 	if (!sender->eof_acked && sender->ack_deadline != 0 && now_ms >= sender->ack_deadline) {
+		raise2(sender, CFDP_IND_ACK_TIMER, sender->offset, CFDP_COND_NO_ERROR, 0, "");
 		if (sender->ack_tries >= sender->ack_limit) {
-			return fail(sender);
+			return fail_cond(sender, 0, CFDP_COND_ACK_LIMIT);
 		}
 		sender->ack_tries++;
 		if (send_eof(sender, now_ms) != CFDP_OK) {
@@ -530,7 +610,7 @@ static int ready_or_hold(struct cfdp_sender2 *sender, uint64_t now_ms)
 	}
 	if (sender->inactivity_ms != 0 && sender->clock_started && now_ms >= sender->idle_origin &&
 	    now_ms - sender->idle_origin > sender->inactivity_ms) {
-		return fail(sender);
+		return fail_cond(sender, CFDP_IND_INACTIVITY_TIMER, CFDP_COND_INACTIVITY);
 	}
 	return CFDP_OK;
 }
@@ -584,6 +664,10 @@ int cfdp_sender2_step(struct cfdp_sender2 *sender, uint64_t now_ms)
 	}
 	if (sender->phase == PH_FAIL) {
 		return -1;
+	}
+	if (sender->need_transaction) {
+		sender->need_transaction = 0;
+		raise2(sender, CFDP_IND_TRANSACTION, sender->offset, CFDP_COND_NO_ERROR, 0, "");
 	}
 	rc = ready_or_hold(sender, now_ms);
 	if (rc != CFDP_OK) {
@@ -689,6 +773,7 @@ int cfdp_sender2_resume(struct cfdp_sender2 **out, const struct cfdp_sender2_cfg
 		return -1;
 	}
 	sender->offset = offset;
+	sender->need_transaction = 0;
 	sender->eof_acked = eof_acked;
 	if (strcmp(phase, "meta") == 0) {
 		sender->phase = PH_META;

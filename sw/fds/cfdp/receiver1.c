@@ -13,6 +13,7 @@
 #include "receiver1.h"
 
 #include "checksum.h"
+#include "indicate.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -35,6 +36,13 @@ struct cfdp_receiver1 {
 	unsigned checksum;
 	uint64_t received;
 	int phase;
+	struct cfdp_indications *indications;
+	uint64_t dest;
+	char local_path[256];
+	char remote_path[256];
+	int eof_raised;
+	int fault_raised;
+	int finished_raised;
 };
 
 int cfdp_receiver1_new(struct cfdp_receiver1 **out, int fd, uint64_t source, uint64_t sequence,
@@ -62,6 +70,45 @@ int cfdp_receiver1_new(struct cfdp_receiver1 **out, int fd, uint64_t source, uin
 	receiver->phase = PH_OPEN;
 	*out = receiver;
 	return 0;
+}
+
+static void copy_path(char *dst, const char *src)
+{
+	size_t n = 0;
+
+	if (src != NULL) {
+		n = strlen(src);
+		if (n > 255) {
+			n = 255;
+		}
+		memcpy(dst, src, n);
+	}
+	dst[n] = '\0';
+}
+
+static void raise_r1(struct cfdp_receiver1 *receiver, int type, uint64_t offset, int condition, int success,
+		     const char *carrier)
+{
+	cfdp_raise(receiver->indications, type, receiver->source, receiver->sequence, receiver->dest, offset,
+		   receiver->file_size, condition, success, CFDP_IND_TO_US, 1, receiver->local_path,
+		   receiver->remote_path, carrier);
+}
+
+void cfdp_receiver1_attach(struct cfdp_receiver1 *receiver, struct cfdp_indications *bus, uint64_t dest,
+			   const char *local_path, const char *remote_path, int claim)
+{
+	if (receiver == NULL) {
+		return;
+	}
+	receiver->indications = bus;
+	receiver->dest = dest;
+	copy_path(receiver->local_path, local_path);
+	copy_path(receiver->remote_path, remote_path);
+	if (bus == NULL || !claim || receiver->finished_raised) {
+		return;
+	}
+	raise_r1(receiver, CFDP_IND_TRANSACTION, 0, CFDP_COND_NO_ERROR, 0, "");
+	raise_r1(receiver, CFDP_IND_METADATA_RECV, 0, CFDP_COND_NO_ERROR, 0, CFDP_IND_CARRIER_METADATA);
 }
 
 void cfdp_receiver1_free(struct cfdp_receiver1 *receiver)
@@ -109,9 +156,35 @@ int cfdp_receiver1_set_received(struct cfdp_receiver1 *receiver, uint64_t receiv
 	return 0;
 }
 
+static void finish_r1(struct cfdp_receiver1 *receiver, int condition, int success)
+{
+	if (receiver->finished_raised) {
+		return;
+	}
+	receiver->finished_raised = 1;
+	if (condition != CFDP_COND_NO_ERROR && !receiver->fault_raised) {
+		receiver->fault_raised = 1;
+		raise_r1(receiver, CFDP_IND_FAULT, receiver->received, condition, 0, "");
+	}
+	raise_r1(receiver, CFDP_IND_TRANSACTION_FINISHED, receiver->received, condition, success, "");
+}
+
 static int fail(struct cfdp_receiver1 *receiver)
 {
+	if (receiver->phase != PH_FAIL && receiver->phase != PH_DONE) {
+		receiver->phase = PH_FAIL;
+		finish_r1(receiver, CFDP_COND_NO_ERROR, 0);
+	}
+	return -1;
+}
+
+static int fail_cond(struct cfdp_receiver1 *receiver, int condition)
+{
+	if (receiver->phase == PH_FAIL || receiver->phase == PH_DONE) {
+		return receiver->phase == PH_DONE ? CFDP_RX_DONE : -1;
+	}
 	receiver->phase = PH_FAIL;
+	finish_r1(receiver, condition, 0);
 	return -1;
 }
 
@@ -191,6 +264,9 @@ static int take_file_data(struct cfdp_receiver1 *receiver, const struct cfdp_pdu
 	if (write_at(receiver->fd, pdu->offset, pdu->file_data, pdu->file_data_len) != 0) {
 		return fail(receiver);
 	}
+	if (pdu->file_data_len > 0) {
+		raise_r1(receiver, CFDP_IND_FILE_SEGMENT_RECV, pdu->offset, CFDP_COND_NO_ERROR, 0, "");
+	}
 	if (pdu->offset <= receiver->received) {
 		uint64_t end = pdu->offset + pdu->file_data_len;
 
@@ -201,27 +277,43 @@ static int take_file_data(struct cfdp_receiver1 *receiver, const struct cfdp_pdu
 	return CFDP_RX_AGAIN;
 }
 
+static void note_eof(struct cfdp_receiver1 *receiver, int condition)
+{
+	if (receiver->eof_raised) {
+		return;
+	}
+	receiver->eof_raised = 1;
+	raise_r1(receiver, CFDP_IND_EOF_RECV, receiver->received, condition, 0, CFDP_IND_CARRIER_EOF);
+}
+
 static int take_eof(struct cfdp_receiver1 *receiver, const struct cfdp_pdu *pdu)
 {
 	struct stat st;
 	uint32_t sum = 0;
 
 	if (pdu->condition != CFDP_COND_NO_ERROR) {
-		return fail(receiver);
+		note_eof(receiver, pdu->condition);
+		return fail_cond(receiver, pdu->condition);
 	}
 	if (fstat(receiver->fd, &st) != 0 || st.st_size < 0) {
+		note_eof(receiver, CFDP_COND_NO_ERROR);
 		return fail(receiver);
 	}
 	if ((uint64_t)st.st_size != pdu->file_size || pdu->file_size != receiver->file_size) {
-		return fail(receiver);
+		note_eof(receiver, CFDP_COND_FILESIZE);
+		return fail_cond(receiver, CFDP_COND_FILESIZE);
 	}
 	if (stored_checksum(receiver->fd, pdu->file_size, receiver->checksum, &sum) != 0) {
-		return fail(receiver);
+		note_eof(receiver, CFDP_COND_CHECKSUM);
+		return fail_cond(receiver, CFDP_COND_CHECKSUM);
 	}
 	if (sum != pdu->file_checksum) {
-		return fail(receiver);
+		note_eof(receiver, CFDP_COND_CHECKSUM);
+		return fail_cond(receiver, CFDP_COND_CHECKSUM);
 	}
+	note_eof(receiver, CFDP_COND_NO_ERROR);
 	receiver->phase = PH_DONE;
+	finish_r1(receiver, CFDP_COND_NO_ERROR, 1);
 	return CFDP_RX_DONE;
 }
 

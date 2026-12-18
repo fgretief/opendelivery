@@ -15,6 +15,7 @@
 #include "receiver2.h"
 
 #include "checksum.h"
+#include "indicate.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -74,7 +75,35 @@ struct cfdp_receiver2 {
 	int act_n;
 	uint8_t extra[512];
 	size_t extra_len;
+	struct cfdp_indications *indications;
+	char local_path[256];
+	char remote_path[256];
+	int fault_raised;
 };
+
+static void copy_path(char *dst, const char *src)
+{
+	size_t n = 0;
+
+	if (src != NULL) {
+		n = strlen(src);
+		if (n > 255) {
+			n = 255;
+		}
+		memcpy(dst, src, n);
+	}
+	dst[n] = '\0';
+}
+
+static void raise_rx(struct cfdp_receiver2 *receiver, int type, uint64_t offset, int condition, int success,
+		     const char *carrier)
+{
+	cfdp_raise(receiver->indications, type, receiver->tx.source, receiver->tx.sequence, receiver->tx.dest,
+		   offset, receiver->file_size, condition, success, CFDP_IND_TO_US, 2, receiver->local_path,
+		   receiver->remote_path, carrier);
+}
+
+static uint64_t reception_progress(const struct cfdp_receiver2 *receiver);
 
 int cfdp_receiver2_new(struct cfdp_receiver2 **out, const struct cfdp_receiver2_cfg *cfg)
 {
@@ -110,6 +139,13 @@ int cfdp_receiver2_new(struct cfdp_receiver2 **out, const struct cfdp_receiver2_
 		receiver->gaps[0].start = 0;
 		receiver->gaps[0].end = cfg->file_size;
 		receiver->gap_n = 1;
+	}
+	receiver->indications = cfg->indications;
+	copy_path(receiver->local_path, cfg->local_path);
+	copy_path(receiver->remote_path, cfg->remote_path);
+	if (cfg->indications != NULL && !cfg->resume) {
+		raise_rx(receiver, CFDP_IND_TRANSACTION, 0, CFDP_COND_NO_ERROR, 0, "");
+		raise_rx(receiver, CFDP_IND_METADATA_RECV, 0, CFDP_COND_NO_ERROR, 0, CFDP_IND_CARRIER_METADATA);
 	}
 	*out = receiver;
 	return 0;
@@ -179,9 +215,46 @@ uint64_t cfdp_receiver2_deadline(const struct cfdp_receiver2 *receiver)
 
 static int fail(struct cfdp_receiver2 *receiver)
 {
+	if (receiver->phase != PH_FAIL && receiver->phase != PH_DONE) {
+		receiver->phase = PH_FAIL;
+		receiver->nak_deadline = 0;
+		receiver->ack_deadline = 0;
+		raise_rx(receiver, CFDP_IND_TRANSACTION_FINISHED, reception_progress(receiver),
+			 receiver->fin_condition, 0, "");
+	}
+	return -1;
+}
+
+static void declare_fault(struct cfdp_receiver2 *receiver, int condition)
+{
+	receiver->fin_condition = (uint8_t)condition;
+	if (receiver->fault_raised) {
+		return;
+	}
+	receiver->fault_raised = 1;
+	raise_rx(receiver, CFDP_IND_FAULT, reception_progress(receiver), condition, 0, "");
+}
+
+static int fail_cond(struct cfdp_receiver2 *receiver, int timer, int condition)
+{
+	uint64_t offset;
+
+	if (receiver->phase == PH_FAIL || receiver->phase == PH_DONE) {
+		return -1;
+	}
+	receiver->fin_condition = (uint8_t)condition;
 	receiver->phase = PH_FAIL;
 	receiver->nak_deadline = 0;
 	receiver->ack_deadline = 0;
+	offset = reception_progress(receiver);
+	if (timer != 0) {
+		raise_rx(receiver, timer, offset, condition, 0, "");
+	}
+	if (!receiver->fault_raised) {
+		receiver->fault_raised = 1;
+		raise_rx(receiver, CFDP_IND_FAULT, offset, condition, 0, "");
+	}
+	raise_rx(receiver, CFDP_IND_TRANSACTION_FINISHED, offset, condition, 0, "");
 	return -1;
 }
 
@@ -452,7 +525,7 @@ static void queue_finished(struct cfdp_receiver2 *receiver)
 	if (receiver->fin_condition == CFDP_COND_NO_ERROR && receiver->gap_n == 0) {
 		if (stored_checksum(receiver->fd, receiver->file_size, receiver->checksum, &sum) != 0 ||
 		    sum != receiver->expected_sum) {
-			receiver->fin_condition = CFDP_COND_CHECKSUM;
+			declare_fault(receiver, CFDP_COND_CHECKSUM);
 		}
 	}
 	push_act(receiver, ACT_FINISHED);
@@ -489,7 +562,7 @@ static int ready_or_hold(struct cfdp_receiver2 *receiver, uint64_t now_ms)
 	}
 	if (receiver->inactivity_ms != 0 && receiver->clock_started && now_ms >= receiver->idle_origin &&
 	    now_ms - receiver->idle_origin > receiver->inactivity_ms) {
-		return fail(receiver);
+		return fail_cond(receiver, CFDP_IND_INACTIVITY_TIMER, CFDP_COND_INACTIVITY);
 	}
 	return CFDP_OK;
 }
@@ -520,6 +593,9 @@ int cfdp_receiver2_input(struct cfdp_receiver2 *receiver, const struct cfdp_pdu 
 			return fail(receiver);
 		}
 		cover(receiver, pdu->offset, pdu->file_data_len);
+		if (pdu->file_data_len > 0) {
+			raise_rx(receiver, CFDP_IND_FILE_SEGMENT_RECV, pdu->offset, CFDP_COND_NO_ERROR, 0, "");
+		}
 		if (receiver->eof_seen && receiver->gap_n == 0) {
 			receiver->nak_deadline = 0;
 			queue_finished(receiver);
@@ -528,10 +604,19 @@ int cfdp_receiver2_input(struct cfdp_receiver2 *receiver, const struct cfdp_pdu 
 		return CFDP_STEP_WAIT;
 	}
 	if (pdu->directive == CFDP_DIRECTIVE_EOF && pdu->header.direction == CFDP_DIR_TO_RECEIVER) {
+		int first_eof = !receiver->eof_seen;
+
 		receiver->expected_sum = pdu->file_checksum;
 		receiver->fin_condition =
 			pdu->file_size == receiver->file_size ? CFDP_COND_NO_ERROR : CFDP_COND_FILESIZE;
 		receiver->eof_seen = 1;
+		if (first_eof) {
+			raise_rx(receiver, CFDP_IND_EOF_RECV, reception_progress(receiver), receiver->fin_condition, 0,
+				 CFDP_IND_CARRIER_EOF);
+		}
+		if (receiver->fin_condition != CFDP_COND_NO_ERROR) {
+			declare_fault(receiver, receiver->fin_condition);
+		}
 		if (!act_pending(receiver, ACT_ACK_EOF)) {
 			push_act(receiver, ACT_ACK_EOF);
 		}
@@ -553,7 +638,12 @@ int cfdp_receiver2_input(struct cfdp_receiver2 *receiver, const struct cfdp_pdu 
 	if (pdu->directive == CFDP_DIRECTIVE_ACK && pdu->ack_directive == CFDP_DIRECTIVE_FINISHED &&
 	    pdu->header.direction == CFDP_DIR_TO_RECEIVER) {
 		receiver->ack_deadline = 0;
+		if (receiver->fin_condition != CFDP_COND_NO_ERROR) {
+			declare_fault(receiver, receiver->fin_condition);
+		}
 		receiver->phase = receiver->fin_condition == CFDP_COND_NO_ERROR ? PH_DONE : PH_FAIL;
+		raise_rx(receiver, CFDP_IND_TRANSACTION_FINISHED, reception_progress(receiver), receiver->fin_condition,
+			 receiver->phase == PH_DONE, "");
 		return receiver->phase == PH_DONE ? CFDP_STEP_DONE : -1;
 	}
 	return CFDP_STEP_WAIT;
@@ -596,8 +686,9 @@ int cfdp_receiver2_step(struct cfdp_receiver2 *receiver, uint64_t now_ms)
 	}
 	if (receiver->nak_deadline != 0 && now_ms >= receiver->nak_deadline && receiver->gap_n > 0 &&
 	    !receiver->finished_sent) {
+		raise_rx(receiver, CFDP_IND_NAK_TIMER, reception_progress(receiver), CFDP_COND_NO_ERROR, 0, "");
 		if (receiver->nak_tries >= receiver->nak_limit) {
-			return fail(receiver);
+			return fail_cond(receiver, 0, CFDP_COND_NAK_LIMIT);
 		}
 		receiver->nak_tries++;
 		rc = emit_nak(receiver, now_ms);
@@ -605,7 +696,7 @@ int cfdp_receiver2_step(struct cfdp_receiver2 *receiver, uint64_t now_ms)
 	}
 	if (receiver->ack_deadline != 0 && now_ms >= receiver->ack_deadline && receiver->finished_sent) {
 		if (receiver->ack_tries >= receiver->ack_limit) {
-			return fail(receiver);
+			return fail_cond(receiver, 0, CFDP_COND_ACK_LIMIT);
 		}
 		receiver->ack_tries++;
 		rc = emit_finished(receiver, now_ms);

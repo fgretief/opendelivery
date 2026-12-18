@@ -134,6 +134,9 @@ fdsctl send --local image.bin --remote downlink/image.bin --entity 48 --class 2 
 fdsctl receive --local /data/uplink.bin --remote uplink/image.bin --class 2
 fdsctl list
 fdsctl cancel 1
+fdsctl monitor [--type NAME]... [--reserved]
+fdsctl messages [--prefix HEX] [--reserved]
+fdsctl tell --entity 48 --octets 6869 [--class 1] [--in-reply-to 2-9]
 fdsctl list-directory /
 ```
 
@@ -317,10 +320,12 @@ The peer receives no EOF and no Finished.
 
 **Suspend, resume, and store-and-forward.** Suspend and Resume, the suspend
 condition, and the remote suspend and remote resume messages are absent.
-There is no store-and-forward waypoint. The SFO reserved messages are ignored:
+There is no store-and-forward waypoint. The SFO reserved messages are not
+executed:
 request, report, filestore request, filestore response, flow label,
-fault-handler override, and message to user. A PDU whose destination is not
-this entity is discarded.
+fault-handler override, and message to user. A subscriber that asks for
+reserved `message-to-user` still receives a copy. A PDU whose destination is
+not this entity is discarded.
 
 **File shape.** Every file is bounded. The size is known when Metadata is
 sent. Unbounded files are rejected by omission: nothing accepts a size that is
@@ -343,22 +348,32 @@ sender inactivity timer. A keep-alive limit is not counted.
 clear. An incoming Class 1 transfer does not answer with Finished, including
 when the sender set the closure bit.
 
-**User messages and proxy options.** A Message to User TLV is handled when it
-is a directory listing request or a proxy put request. Any other message,
-including an application string, is ignored. The daemon does not deliver it
-to a local user. There is no report primitive, prompted report, periodic
-report, or remote status report. These reserved proxy messages are ignored:
-message to user, filestore request, fault-handler override, transmission
-mode, flow label, segmentation control, put response, filestore response, put
-cancel, and closure request. A proxy put starts a Class 1 send to an entity
-that is already a peer on the transport that received the request. The
-transmission mode inside the request is not applied. A destination that needs
-another transport is not reached.
+**User messages and proxy options.** Directory listing and proxy put still run
+inside the daemon. Any other application Message to User TLV is delivered to
+`SubscribeUserMessages` and to a `Monitor` call that asks for
+`message-to-user`. The octets are hex. A ring of 32 holds those messages
+while no subscriber is connected, and a full ring counts
+`user_messages_dropped`. `fdsctl messages` prints them. `fdsctl tell` sends a
+zero-length transaction named `.msg`, and adds an originating-transaction id
+when `--in-reply-to` is set. There is no report primitive, prompted report,
+periodic report, or remote status report. These reserved proxy messages are
+not executed: message to user, filestore request, fault-handler override,
+transmission mode, flow label, segmentation control, put response, filestore
+response, put cancel, and closure request. A call that passes `--reserved`
+still receives a copy, and the journal records that type once. A proxy put
+starts a Class 1 send to an entity that is already a peer on the transport
+that received the request. The transmission mode inside the request is not
+applied. A destination that needs another transport is not reached.
 
-**Indications.** The service does not emit the CFDP user indications
-(EOF-sent, file-segment-receive, suspended, resumed, fault, abandoned).
-`ListTransfers`, the journal, and the Finished PDU are the record of a
-transfer.
+**Indications.** The machines raise the CFDP user indications on an in-process
+bus. `fdsctl monitor` holds `Monitor` and prints each event. An empty type
+list is transaction, metadata-sent, metadata-recv, eof-sent, eof-recv,
+transaction-finished, and fault. File-segment and timer events arrive only
+when the caller names them. `ListTransfers` also returns offset, file size,
+condition, and the last indication. `GetStatus` adds the subscriber count,
+`indications_dropped`, and `user_messages_dropped`. Suspended, resumed,
+abandoned, and report are named and never raised. The layout is
+`docs/architecture.md`.
 
 **Limits.** Thirty-two transactions can be open at once. A Class 2 receiver
 keeps at most 64 gaps, and a NAK carries at most 32 extents. A longer hole

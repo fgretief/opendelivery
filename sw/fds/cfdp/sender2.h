@@ -22,7 +22,7 @@ struct cfdp_sender2_cfg {
 	struct cfdp_tx tx;
 	struct cfdp_transport *transport;
 	uint64_t dest_entity;
-	int fd;
+	int fd; /* -1 is allowed when file_size is 0. No file is read. */
 	uint64_t file_size;
 	unsigned checksum;
 	uint32_t inactivity_ms;
@@ -30,6 +30,10 @@ struct cfdp_sender2_cfg {
 	unsigned ack_limit;
 	const char *source_name;
 	const char *dest_name;
+	/* Copied onto the Metadata PDU. NULL when tlv_count is 0. */
+	const struct cfdp_tlv *tlvs;
+	size_t tlv_count;
+	struct cfdp_indications *indications; /* NULL leaves the step result unchanged */
 };
 
 int cfdp_sender2_new(struct cfdp_sender2 **out, const struct cfdp_sender2_cfg *cfg);

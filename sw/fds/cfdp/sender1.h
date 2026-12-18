@@ -16,12 +16,13 @@
 #include "transport.h"
 
 struct cfdp_sender1;
+struct cfdp_indications;
 
 struct cfdp_sender1_cfg {
 	struct cfdp_tx tx;
 	struct cfdp_transport *transport;
 	uint64_t dest_entity;
-	int fd;
+	int fd; /* -1 is allowed when file_size is 0. No file is read. */
 	uint64_t file_size;
 	unsigned checksum;
 	uint32_t inactivity_ms; /* 0 disables the timer */
@@ -30,6 +31,7 @@ struct cfdp_sender1_cfg {
 	/* Copied onto the Metadata PDU. NULL when tlv_count is 0. */
 	const struct cfdp_tlv *tlvs;
 	size_t tlv_count;
+	struct cfdp_indications *indications; /* NULL leaves the step result unchanged */
 };
 
 enum {

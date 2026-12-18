@@ -16,6 +16,7 @@
 #include "pdu.h"
 
 struct cfdp_receiver1;
+struct cfdp_indications;
 
 enum {
 	CFDP_RX_AGAIN = 0, /* accepted, the transaction stays open */
@@ -27,6 +28,10 @@ enum {
  */
 int cfdp_receiver1_new(struct cfdp_receiver1 **out, int fd, uint64_t source, uint64_t sequence,
 		       uint64_t file_size, unsigned checksum);
+
+/* claim 1 raises transaction and metadata-recv. Paths are copied. */
+void cfdp_receiver1_attach(struct cfdp_receiver1 *receiver, struct cfdp_indications *bus, uint64_t dest,
+			   const char *local_path, const char *remote_path, int claim);
 
 void cfdp_receiver1_free(struct cfdp_receiver1 *receiver);
 

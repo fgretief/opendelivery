@@ -7,17 +7,53 @@ type Transfer (
 	remote_path: string,
 	class: int,
 	checksum: string,
-	state: string
+	state: string,
+	offset: int,
+	file_size: int,
+	condition: string,
+	last_indication: string
+)
+
+type Indication (
+	type: string,
+	id: string,
+	direction: string,
+	local_path: string,
+	remote_path: string,
+	class: int,
+	offset: int,
+	file_size: int,
+	condition: string,
+	success: bool,
+	carrier: string,
+	octets: string
+)
+
+type UserMessage (
+	id: string,
+	entity: int,
+	direction: string,
+	carrier: string,
+	octets: string
 )
 
 method GetStatus() -> (
 	driver_present: bool,
 	driver_abi: int,
 	queued: int,
-	features: string
+	features: string,
+	indication_subscribers: int,
+	indications_dropped: int,
+	user_messages_dropped: int
 )
 
 method ListTransfers() -> (transfers: []Transfer)
+
+method Monitor(types: []string, reserved: bool) -> (indication: Indication)
+
+method SubscribeUserMessages(prefix: string, reserved: bool) -> (message: UserMessage)
+
+method SendUserMessage(entity: int, octets: string, class: int, in_reply_to: string) -> (id: string)
 
 method StartTransfer(
 	local_path: string,

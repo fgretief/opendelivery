@@ -63,6 +63,7 @@
 #include "cfdp/config.h"
 #include "cfdp/features.h"
 #include "cfdp/filestore.h"
+#include "cfdp/indicate.h"
 #include "cfdp/pdu.h"
 #include "cfdp/persist.h"
 #include "cfdp/receiver1.h"
@@ -70,6 +71,7 @@
 #include "cfdp/sender1.h"
 #include "cfdp/sender2.h"
 #include "cfdp/userop.h"
+#include "cfdp/usermsg.h"
 #include "cfdp/transports/udp.h"
 
 #define FDSD_SLOTS 32
@@ -93,7 +95,19 @@ struct transfer {
 	int have_meta;
 	int meta_valid;
 	struct cfdp_persist meta;
+	char condition[32];
+	char last_indication[32];
+	uint64_t seen_offset;
+	uint64_t seen_size;
+	int message_pending;
+	uint8_t message_octets[CFDP_IND_OCTETS_MAX];
+	size_t message_len;
+	int message_reply;
+	uint64_t reply_source;
+	uint64_t reply_sequence;
 };
+
+static char message_name[] = ".msg";
 
 static struct transfer queue[FDSD_SLOTS];
 static uint64_t next_id = 1;
@@ -141,6 +155,29 @@ static sd_event_source *pump_source;
 static sd_event_source *hold_source;
 static sd_event_source *protocol_timer;
 static VarlinkService *service;
+static struct cfdp_indications indications;
+static struct cfdp_monitors watch_monitors;
+static struct cfdp_user_messages user_messages;
+static uint8_t reserved_journaled;
+
+struct fdst_watch {
+	int used;
+	int mon;
+	VarlinkCall *call;
+};
+
+struct fdst_usersub {
+	int used;
+	int sub;
+	VarlinkCall *call;
+};
+
+static struct fdst_watch watches[CFDP_IND_MONITORS];
+static struct fdst_usersub user_subs[CFDP_IND_SUBSCRIBERS];
+
+static void drain_monitors(void);
+static void drain_users(void);
+static void arm_user_message(struct transfer *slot);
 
 static uint64_t take_sequence(void);
 
@@ -281,6 +318,7 @@ static void clear_slot_io(struct transfer *slot)
 		close(slot->file_fd);
 		slot->file_fd = -1;
 	}
+	slot->message_pending = 0;
 }
 
 static void note_state(struct transfer *slot)
@@ -512,6 +550,9 @@ static int pump_senders(void)
 	for (i = 0; i < FDSD_SLOTS; i++) {
 		int rc;
 
+		if (queue[i].message_pending) {
+			arm_user_message(&queue[i]);
+		}
 		if (queue[i].sender == NULL && queue[i].sender2 == NULL && queue[i].receiver2 == NULL) {
 			continue;
 		}
@@ -528,6 +569,8 @@ static int pump_senders(void)
 		schedule(CFDP_STEP_HELD);
 	}
 	arm_protocol_timer();
+	drain_monitors();
+	drain_users();
 	return progress || waiting;
 }
 
@@ -670,6 +713,7 @@ static int arm_class1(struct transfer *slot, const char **reason)
 	cfg.inactivity_ms = inactivity_ms;
 	cfg.source_name = rel;
 	cfg.dest_name = slot->remote_path;
+	cfg.indications = &indications;
 	if (cfdp_sender1_new(&sender, &cfg) != 0) {
 		close(fd);
 		*reason = "cannot start transfer";
@@ -738,6 +782,7 @@ static int arm_class2(struct transfer *slot, const char **reason)
 	cfg.ack_limit = ack_limit;
 	cfg.source_name = rel;
 	cfg.dest_name = slot->remote_path;
+	cfg.indications = &indications;
 	if (cfdp_sender2_new(&sender, &cfg) != 0) {
 		close(fd);
 		*reason = "cannot start transfer";
@@ -760,6 +805,554 @@ static int arm_class2(struct transfer *slot, const char **reason)
 		schedule(CFDP_STEP_AGAIN);
 	}
 	arm_protocol_timer();
+	return 0;
+}
+
+static int value_fits(uint64_t value, uint8_t width)
+{
+	if (width == 0 || width > 8) {
+		return 0;
+	}
+	if (width == 8) {
+		return 1;
+	}
+	return value < (1ull << (width * 8u));
+}
+
+static int build_origin_tlv(uint8_t *dst, size_t cap, size_t *len, uint64_t source, uint64_t sequence)
+{
+	uint8_t ew = entity_octets;
+	uint8_t sw = seq_octets;
+	uint8_t i;
+
+	if (ew < 1 || ew > 8 || sw < 1 || sw > 8 || 2u + ew + sw > cap) {
+		return -1;
+	}
+	if (!value_fits(source, ew) || !value_fits(sequence, sw)) {
+		return -1;
+	}
+	dst[0] = CFDP_MSG_ORIGIN;
+	dst[1] = (uint8_t)(((ew - 1u) << 4) | (sw - 1u));
+	for (i = 0; i < ew; i++) {
+		dst[2u + i] = (uint8_t)((source >> (8u * (ew - 1u - i))) & 0xffu);
+	}
+	for (i = 0; i < sw; i++) {
+		dst[2u + ew + i] = (uint8_t)((sequence >> (8u * (sw - 1u - i))) & 0xffu);
+	}
+	*len = 2u + ew + sw;
+	return 0;
+}
+
+/* Queued by SendUserMessage. The pump arms it, so the Varlink call does not
+ * step a machine that may still be inside the subscriber that asked to send.
+ */
+static void arm_user_message(struct transfer *slot)
+{
+	struct cfdp_tlv tlvs[2];
+	uint8_t origin[24];
+	size_t origin_len = 0;
+	struct fdst_route *route;
+	int class;
+	size_t ntlvs;
+
+	slot->message_pending = 0;
+	route = route_by_entity(slot->dest_entity);
+	class = (int)slot->class;
+	if (route == NULL || (class != 1 && class != 2) || slot->message_len == 0 ||
+	    slot->message_len > CFDP_IND_OCTETS_MAX) {
+		snprintf(slot->state, sizeof(slot->state), "failed");
+		return;
+	}
+	tlvs[0].type = CFDP_TLV_MESSAGE;
+	tlvs[0].len = (uint8_t)slot->message_len;
+	tlvs[0].value = slot->message_octets;
+	ntlvs = 1;
+	if (slot->message_reply) {
+		if (build_origin_tlv(origin, sizeof(origin), &origin_len, slot->reply_source,
+				     slot->reply_sequence) != 0) {
+			snprintf(slot->state, sizeof(slot->state), "failed");
+			return;
+		}
+		tlvs[1].type = CFDP_TLV_MESSAGE;
+		tlvs[1].len = (uint8_t)origin_len;
+		tlvs[1].value = origin;
+		ntlvs = 2;
+	}
+	if (class == 1) {
+		struct cfdp_sender1_cfg cfg;
+		struct cfdp_sender1 *sender = NULL;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.tx.direction = CFDP_DIR_TO_RECEIVER;
+		cfg.tx.mode = CFDP_MODE_UNACK;
+		cfg.tx.entity_octets = entity_octets;
+		cfg.tx.seq_octets = seq_octets;
+		cfg.tx.source = entity_id;
+		cfg.tx.sequence = take_sequence();
+		cfg.tx.dest = route->entity;
+		cfdp_tx_set_peer(&cfg.tx, route->protocol);
+		if (pdu_crc && cfg.tx.protocol != CFDP_PROTOCOL_V1) {
+			cfg.tx.crc = 1;
+		}
+		cfg.transport = route->transport;
+		cfg.dest_entity = route->entity;
+		cfg.fd = -1;
+		cfg.file_size = 0;
+		cfg.checksum = CFDP_CHECKSUM_MODULAR;
+		cfg.inactivity_ms = inactivity_ms;
+		cfg.source_name = message_name;
+		cfg.dest_name = message_name;
+		cfg.tlvs = tlvs;
+		cfg.tlv_count = ntlvs;
+		cfg.indications = &indications;
+		if (cfdp_sender1_new(&sender, &cfg) != 0) {
+			snprintf(slot->state, sizeof(slot->state), "failed");
+			return;
+		}
+		slot->sender = sender;
+		stamp_slot(slot, &cfg.tx, 0, cfg.checksum);
+	} else {
+		struct cfdp_sender2_cfg cfg;
+		struct cfdp_sender2 *sender = NULL;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.tx.direction = CFDP_DIR_TO_RECEIVER;
+		cfg.tx.mode = CFDP_MODE_ACK;
+		cfg.tx.entity_octets = entity_octets;
+		cfg.tx.seq_octets = seq_octets;
+		cfg.tx.source = entity_id;
+		cfg.tx.sequence = take_sequence();
+		cfg.tx.dest = route->entity;
+		cfdp_tx_set_peer(&cfg.tx, route->protocol);
+		if (pdu_crc && cfg.tx.protocol != CFDP_PROTOCOL_V1) {
+			cfg.tx.crc = 1;
+		}
+		cfg.transport = route->transport;
+		cfg.dest_entity = route->entity;
+		cfg.fd = -1;
+		cfg.file_size = 0;
+		cfg.checksum = CFDP_CHECKSUM_MODULAR;
+		cfg.inactivity_ms = inactivity_ms;
+		cfg.ack_ms = ack_ms;
+		cfg.ack_limit = ack_limit;
+		cfg.source_name = message_name;
+		cfg.dest_name = message_name;
+		cfg.tlvs = tlvs;
+		cfg.tlv_count = ntlvs;
+		cfg.indications = &indications;
+		if (cfdp_sender2_new(&sender, &cfg) != 0) {
+			snprintf(slot->state, sizeof(slot->state), "failed");
+			return;
+		}
+		slot->sender2 = sender;
+		stamp_slot(slot, &cfg.tx, 0, cfg.checksum);
+	}
+	slot->file_fd = -1;
+	snprintf(slot->state, sizeof(slot->state), "active");
+}
+
+static int64_t as_varlink_int(uint64_t value)
+{
+	if (value > (uint64_t)INT64_MAX) {
+		return INT64_MAX;
+	}
+	return (int64_t)value;
+}
+
+static void slot_progress(const struct transfer *slot, uint64_t *offset, uint64_t *file_size)
+{
+	char phase[16];
+	uint64_t off = slot->have_meta ? slot->meta.offset : slot->seen_offset;
+	uint64_t size = slot->have_meta ? slot->meta.file_size : slot->seen_size;
+
+	if (slot->sender != NULL) {
+		cfdp_sender1_progress(slot->sender, phase, sizeof(phase), &off);
+	} else if (slot->sender2 != NULL) {
+		int eof_acked = 0;
+
+		cfdp_sender2_snapshot(slot->sender2, phase, sizeof(phase), &off, &eof_acked);
+	} else if (slot->receiver2 != NULL) {
+		struct cfdp_extent gaps[CFDP_PERSIST_GAPS];
+		size_t gap_n = 0;
+		int eof_seen = 0;
+		int finished_sent = 0;
+		uint32_t expected = 0;
+
+		cfdp_receiver2_progress(slot->receiver2, phase, sizeof(phase), gaps, CFDP_PERSIST_GAPS, &gap_n,
+					&eof_seen, &finished_sent, &expected);
+		off = gap_n > 0 ? gaps[0].start : size;
+	} else if (slot->receiver != NULL) {
+		cfdp_receiver1_progress(slot->receiver, phase, sizeof(phase), &off);
+	}
+	*offset = off;
+	*file_size = size;
+}
+
+static void release_watch(struct fdst_watch *watch)
+{
+	if (watch == NULL || !watch->used) {
+		return;
+	}
+	cfdp_monitor_close(&watch_monitors, watch->mon);
+	watch->call = NULL;
+	watch->used = 0;
+}
+
+static void monitor_closed(VarlinkCall *call, void *userdata)
+{
+	(void)call;
+	release_watch(userdata);
+}
+
+static void hex_encode(const uint8_t *octets, size_t len, char *dst, size_t cap)
+{
+	static const char digits[] = "0123456789abcdef";
+	size_t i;
+
+	if (cap == 0) {
+		return;
+	}
+	if (octets == NULL || len * 2u + 1u > cap) {
+		dst[0] = '\0';
+		return;
+	}
+	for (i = 0; i < len; i++) {
+		dst[i * 2u] = digits[octets[i] >> 4];
+		dst[i * 2u + 1u] = digits[octets[i] & 0x0fu];
+	}
+	dst[len * 2u] = '\0';
+}
+
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+/* 0 and writes the octets. -1 when the text is odd, not hex, or longer than cap. */
+static int hex_decode(const char *text, uint8_t *dst, size_t cap, size_t *out_len)
+{
+	size_t n;
+	size_t i;
+
+	if (text == NULL) {
+		return -1;
+	}
+	n = strlen(text);
+	if ((n % 2u) != 0 || n / 2u > cap) {
+		return -1;
+	}
+	for (i = 0; i < n; i += 2u) {
+		int hi = hex_nibble(text[i]);
+		int lo = hex_nibble(text[i + 1u]);
+
+		if (hi < 0 || lo < 0) {
+			return -1;
+		}
+		dst[i / 2u] = (uint8_t)((hi << 4) | lo);
+	}
+	*out_len = n / 2u;
+	return 0;
+}
+
+static void event_id(const struct cfdp_ind_event *ev, char *dst, size_t cap)
+{
+	int i;
+
+	for (i = 0; i < FDSD_SLOTS; i++) {
+		if (!queue[i].used || !queue[i].have_meta) {
+			continue;
+		}
+		if (queue[i].meta.source == ev->source && queue[i].meta.sequence == ev->sequence) {
+			snprintf(dst, cap, "%llu", (unsigned long long)queue[i].id);
+			return;
+		}
+	}
+	snprintf(dst, cap, "%llu-%llu", (unsigned long long)ev->source, (unsigned long long)ev->sequence);
+}
+
+static long reply_indication(VarlinkCall *call, const struct cfdp_ind_event *ev)
+{
+	VarlinkObject *out = NULL;
+	VarlinkObject *indication = NULL;
+	char id[64];
+	const char *name;
+	long rc;
+
+	name = cfdp_indication_name(ev->type);
+	if (name == NULL) {
+		return -1;
+	}
+	event_id(ev, id, sizeof(id));
+	rc = varlink_object_new(&out);
+	if (rc < 0) {
+		return rc;
+	}
+	rc = varlink_object_new(&indication);
+	if (rc < 0) {
+		varlink_object_unref(out);
+		return rc;
+	}
+	varlink_object_set_string(indication, "type", name);
+	varlink_object_set_string(indication, "id", id);
+	varlink_object_set_string(indication, "direction", cfdp_indication_direction_name(ev->direction));
+	varlink_object_set_string(indication, "local_path", ev->local_path);
+	varlink_object_set_string(indication, "remote_path", ev->remote_path);
+	varlink_object_set_int(indication, "class", ev->class);
+	varlink_object_set_int(indication, "offset", as_varlink_int(ev->offset));
+	varlink_object_set_int(indication, "file_size", as_varlink_int(ev->file_size));
+	varlink_object_set_string(indication, "condition", cfdp_condition_name(ev->condition));
+	varlink_object_set_bool(indication, "success", ev->success ? true : false);
+	varlink_object_set_string(indication, "carrier", ev->carrier);
+	{
+		char hex[CFDP_IND_OCTETS_MAX * 2u + 1u];
+
+		hex_encode(ev->octets, ev->octets_len, hex, sizeof(hex));
+		varlink_object_set_string(indication, "octets", hex);
+	}
+	varlink_object_set_object(out, "indication", indication);
+	varlink_object_unref(indication);
+	rc = varlink_call_reply(call, out, VARLINK_REPLY_CONTINUES);
+	varlink_object_unref(out);
+	return rc;
+}
+
+static void drain_monitors(void)
+{
+	int i;
+
+	for (i = 0; i < CFDP_IND_MONITORS; i++) {
+		struct cfdp_ind_event ev;
+		int overflow = 0;
+		int drained = 0;
+
+		if (!watches[i].used || watches[i].call == NULL) {
+			continue;
+		}
+		while (cfdp_monitor_pop(&watch_monitors, watches[i].mon, &ev) == 1) {
+			if (reply_indication(watches[i].call, &ev) < 0) {
+				release_watch(&watches[i]);
+				break;
+			}
+		}
+		if (!watches[i].used) {
+			continue;
+		}
+		if (cfdp_monitor_take_note(&watch_monitors, watches[i].mon, &overflow, &drained) != 0) {
+			continue;
+		}
+		if (overflow) {
+			log_msg(LOG_WARNING, "fdsd: a monitor dropped indications");
+		}
+		if (drained) {
+			log_msg(LOG_INFO, "fdsd: a monitor queue drained");
+		}
+	}
+}
+
+static void release_user(struct fdst_usersub *sub)
+{
+	if (sub == NULL || !sub->used) {
+		return;
+	}
+	cfdp_user_sub_close(&user_messages, sub->sub);
+	sub->call = NULL;
+	sub->used = 0;
+}
+
+static void user_closed(VarlinkCall *call, void *userdata)
+{
+	(void)call;
+	release_user(userdata);
+}
+
+static void user_id(uint64_t source, uint64_t sequence, char *dst, size_t cap)
+{
+	int i;
+
+	for (i = 0; i < FDSD_SLOTS; i++) {
+		if (!queue[i].used || !queue[i].have_meta) {
+			continue;
+		}
+		if (queue[i].meta.source == source && queue[i].meta.sequence == sequence) {
+			snprintf(dst, cap, "%llu", (unsigned long long)queue[i].id);
+			return;
+		}
+	}
+	snprintf(dst, cap, "%llu-%llu", (unsigned long long)source, (unsigned long long)sequence);
+}
+
+static long reply_user(VarlinkCall *call, const struct cfdp_user_msg *msg)
+{
+	VarlinkObject *out = NULL;
+	VarlinkObject *message = NULL;
+	char id[64];
+	char hex[CFDP_IND_OCTETS_MAX * 2u + 1u];
+	uint64_t entity;
+	long rc;
+
+	user_id(msg->source, msg->sequence, id, sizeof(id));
+	entity = msg->direction == CFDP_IND_TO_PEER ? msg->dest : msg->source;
+	hex_encode(msg->octets, msg->octets_len, hex, sizeof(hex));
+	rc = varlink_object_new(&out);
+	if (rc < 0) {
+		return rc;
+	}
+	rc = varlink_object_new(&message);
+	if (rc < 0) {
+		varlink_object_unref(out);
+		return rc;
+	}
+	varlink_object_set_string(message, "id", id);
+	varlink_object_set_int(message, "entity", as_varlink_int(entity));
+	varlink_object_set_string(message, "direction", cfdp_indication_direction_name(msg->direction));
+	varlink_object_set_string(message, "carrier", msg->carrier);
+	varlink_object_set_string(message, "octets", hex);
+	varlink_object_set_object(out, "message", message);
+	varlink_object_unref(message);
+	rc = varlink_call_reply(call, out, VARLINK_REPLY_CONTINUES);
+	varlink_object_unref(out);
+	return rc;
+}
+
+static void drain_users(void)
+{
+	uint64_t dropped;
+	int i;
+
+	for (i = 0; i < CFDP_IND_SUBSCRIBERS; i++) {
+		struct cfdp_user_msg msg;
+
+		if (!user_subs[i].used || user_subs[i].call == NULL) {
+			continue;
+		}
+		while (cfdp_user_sub_pop(&user_messages, user_subs[i].sub, &msg) == 1) {
+			if (reply_user(user_subs[i].call, &msg) < 0) {
+				release_user(&user_subs[i]);
+				break;
+			}
+		}
+	}
+	dropped = cfdp_user_messages_take_note(&user_messages);
+	if (dropped != 0) {
+		log_msg(LOG_WARNING, "fdsd: user message ring dropped %llu", (unsigned long long)dropped);
+	}
+}
+
+static long method_subscribe_users(VarlinkService *service, VarlinkCall *call, VarlinkObject *parameters,
+				   uint64_t flags, void *userdata)
+{
+	const char *prefix_text = NULL;
+	uint8_t prefix[CFDP_IND_OCTETS_MAX];
+	size_t prefix_len = 0;
+	bool reserved = false;
+	int slot;
+	int watch = -1;
+	int i;
+
+	(void)service;
+	(void)userdata;
+	if (!peer_in_fds(varlink_call_get_connection_fd(call))) {
+		return refuse_peer(call);
+	}
+	if ((flags & VARLINK_CALL_MORE) == 0) {
+		return reply_error(call, "InvalidParameter", "prefix", "set more on the call");
+	}
+	if (varlink_object_get_string(parameters, "prefix", &prefix_text) < 0 || prefix_text == NULL) {
+		prefix_text = "";
+	}
+	if (hex_decode(prefix_text, prefix, sizeof(prefix), &prefix_len) != 0) {
+		return reply_error(call, "InvalidParameter", "prefix", "use an even hex string of at most 510 digits");
+	}
+	if (varlink_object_get_bool(parameters, "reserved", &reserved) < 0) {
+		reserved = false;
+	}
+	slot = cfdp_user_sub_open(&user_messages, prefix, prefix_len, reserved);
+	if (slot == CFDP_USER_BAD) {
+		return reply_error(call, "InvalidParameter", "prefix", "longer than 255 octets");
+	}
+	if (slot < 0) {
+		return reply_error(call, "Busy", NULL, "user message list is full");
+	}
+	for (i = 0; i < CFDP_IND_SUBSCRIBERS; i++) {
+		if (!user_subs[i].used) {
+			watch = i;
+			break;
+		}
+	}
+	if (watch < 0) {
+		cfdp_user_sub_close(&user_messages, slot);
+		return reply_error(call, "Busy", NULL, "user message list is full");
+	}
+	user_subs[watch].used = 1;
+	user_subs[watch].sub = slot;
+	user_subs[watch].call = call;
+	if (varlink_call_set_connection_closed_callback(call, user_closed, &user_subs[watch]) < 0) {
+		release_user(&user_subs[watch]);
+		return reply_error(call, "Io", NULL, "cannot watch the connection");
+	}
+	return 0;
+}
+
+static long method_monitor(VarlinkService *service, VarlinkCall *call, VarlinkObject *parameters,
+			   uint64_t flags, void *userdata)
+{
+	VarlinkArray *types = NULL;
+	const char *names[CFDP_IND_COUNT];
+	unsigned long n;
+	unsigned long i;
+	int slot;
+
+	(void)service;
+	(void)userdata;
+	if (!peer_in_fds(varlink_call_get_connection_fd(call))) {
+		return refuse_peer(call);
+	}
+	if ((flags & VARLINK_CALL_MORE) == 0) {
+		return reply_error(call, "InvalidParameter", "types", "set more on the call");
+	}
+	if (varlink_object_get_array(parameters, "types", &types) < 0 || types == NULL) {
+		return reply_error(call, "InvalidParameter", "types", "missing");
+	}
+	n = varlink_array_get_n_elements(types);
+	if (n > CFDP_IND_COUNT) {
+		return reply_error(call, "InvalidParameter", "types", "too many names");
+	}
+	for (i = 0; i < n; i++) {
+		if (varlink_array_get_string(types, i, &names[i]) < 0 || names[i] == NULL) {
+			return reply_error(call, "InvalidParameter", "types", "use indication names");
+		}
+	}
+	slot = cfdp_monitor_open(&watch_monitors, n == 0 ? NULL : names, (size_t)n);
+	if (slot >= 0) {
+		bool reserved = false;
+
+		if (varlink_object_get_bool(parameters, "reserved", &reserved) < 0) {
+			reserved = false;
+		}
+		cfdp_monitor_set_reserved(&watch_monitors, slot, reserved);
+	}
+	if (slot == CFDP_MONITOR_BAD_TYPE) {
+		return reply_error(call, "InvalidParameter", "types", "unknown indication");
+	}
+	if (slot < 0) {
+		return reply_error(call, "Busy", NULL, "monitor list is full");
+	}
+	watches[slot].used = 1;
+	watches[slot].mon = slot;
+	watches[slot].call = call;
+	if (varlink_call_set_connection_closed_callback(call, monitor_closed, &watches[slot]) < 0) {
+		release_watch(&watches[slot]);
+		return reply_error(call, "Io", NULL, "cannot watch the connection");
+	}
 	return 0;
 }
 
@@ -799,6 +1392,12 @@ static long method_get_status(VarlinkService *service, VarlinkCall *call, Varlin
 	}
 	varlink_object_set_int(out, "queued", queued);
 	varlink_object_set_string(out, "features", cfdp_feature_line());
+	varlink_object_set_int(out, "indication_subscribers",
+			       (int64_t)cfdp_indications_count(&indications) +
+				       (int64_t)cfdp_monitors_count(&watch_monitors));
+	varlink_object_set_int(out, "indications_dropped", (int64_t)cfdp_monitors_dropped(&watch_monitors));
+	varlink_object_set_int(out, "user_messages_dropped",
+			       (int64_t)cfdp_user_messages_dropped(&user_messages));
 	rc = varlink_call_reply(call, out, 0);
 	varlink_object_unref(out);
 	return rc;
@@ -844,6 +1443,16 @@ static long method_list(VarlinkService *service, VarlinkCall *call, VarlinkObjec
 		varlink_object_set_int(item, "class", queue[i].class);
 		varlink_object_set_string(item, "checksum", queue[i].checksum);
 		varlink_object_set_string(item, "state", queue[i].state);
+		{
+			uint64_t offset = 0;
+			uint64_t file_size = 0;
+
+			slot_progress(&queue[i], &offset, &file_size);
+			varlink_object_set_int(item, "offset", as_varlink_int(offset));
+			varlink_object_set_int(item, "file_size", as_varlink_int(file_size));
+		}
+		varlink_object_set_string(item, "condition", queue[i].condition);
+		varlink_object_set_string(item, "last_indication", queue[i].last_indication);
 		varlink_array_append_object(transfers, item);
 		varlink_object_unref(item);
 	}
@@ -933,12 +1542,17 @@ static long method_start(VarlinkService *service, VarlinkCall *call, VarlinkObje
 		return reply_error(call, "InvalidParameter", "parameters", "field does not fit");
 	}
 
+	slot->condition[0] = '\0';
+	slot->last_indication[0] = '\0';
+	slot->seen_offset = 0;
+	slot->seen_size = 0;
 	slot->used = true;
 	slot->id = next_id++;
 	slot->class = class;
 	slot->dest_entity = entity_arg < 0 ? 0 : (uint64_t)entity_arg;
 	slot->sender = NULL;
 	slot->file_fd = -1;
+	slot->message_pending = 0;
 	memcpy(slot->state, "queued", sizeof("queued"));
 	if (strcmp(direction, "send") == 0 && (class == 1 || class == 2)) {
 		const char *reason = NULL;
@@ -958,6 +1572,137 @@ static long method_start(VarlinkService *service, VarlinkCall *call, VarlinkObje
 	varlink_object_set_string(out, "id", id);
 	rc = varlink_call_reply(call, out, 0);
 	varlink_object_unref(out);
+	return rc;
+}
+
+/* 0 when in_reply_to is empty. 1 when source and sequence are set. -1 when the id is unknown. */
+static int parse_reply_id(const char *text, uint64_t *source, uint64_t *sequence)
+{
+	char *end = NULL;
+	const char *seq_text;
+	unsigned long long a;
+	unsigned long long b;
+	int i;
+
+	if (text == NULL || text[0] == '\0') {
+		return 0;
+	}
+	errno = 0;
+	a = strtoull(text, &end, 10);
+	if (end == text || errno != 0) {
+		return -1;
+	}
+	if (*end == '-') {
+		seq_text = end + 1;
+		b = strtoull(seq_text, &end, 10);
+		if (end == seq_text || *end != '\0' || errno != 0) {
+			return -1;
+		}
+		*source = a;
+		*sequence = b;
+		return 1;
+	}
+	if (*end != '\0') {
+		return -1;
+	}
+	for (i = 0; i < FDSD_SLOTS; i++) {
+		if (queue[i].used && queue[i].have_meta && queue[i].id == a) {
+			*source = queue[i].meta.source;
+			*sequence = queue[i].meta.sequence;
+			return 1;
+		}
+	}
+	return -1;
+}
+
+static long method_send_user(VarlinkService *service, VarlinkCall *call, VarlinkObject *parameters,
+			     uint64_t flags, void *userdata)
+{
+	const char *octets_text = NULL;
+	const char *reply_text = NULL;
+	int64_t entity_arg = -1;
+	int64_t class = 1;
+	uint8_t octets[CFDP_IND_OCTETS_MAX];
+	size_t octets_len = 0;
+	uint64_t reply_source = 0;
+	uint64_t reply_sequence = 0;
+	int reply;
+	struct transfer *slot = NULL;
+	VarlinkObject *out = NULL;
+	char id[32];
+	int i;
+	long rc;
+
+	(void)service;
+	(void)flags;
+	(void)userdata;
+	if (!peer_in_fds(varlink_call_get_connection_fd(call))) {
+		return refuse_peer(call);
+	}
+	if (varlink_object_get_int(parameters, "entity", &entity_arg) < 0 || entity_arg < 0) {
+		return reply_error(call, "InvalidParameter", "entity", "missing");
+	}
+	if (route_by_entity((uint64_t)entity_arg) == NULL) {
+		return reply_error(call, "InvalidParameter", "entity", "unknown entity");
+	}
+	if (varlink_object_get_int(parameters, "class", &class) < 0) {
+		class = 1;
+	}
+	if (class != 1 && class != 2) {
+		return reply_error(call, "InvalidParameter", "class", "use 1 or 2");
+	}
+	if (varlink_object_get_string(parameters, "octets", &octets_text) < 0 || octets_text == NULL ||
+	    octets_text[0] == '\0' || hex_decode(octets_text, octets, sizeof(octets), &octets_len) != 0 ||
+	    octets_len == 0) {
+		return reply_error(call, "InvalidParameter", "octets", "use an even hex string of 1 to 255 octets");
+	}
+	if (varlink_object_get_string(parameters, "in_reply_to", &reply_text) < 0) {
+		reply_text = "";
+	}
+	reply = parse_reply_id(reply_text, &reply_source, &reply_sequence);
+	if (reply < 0) {
+		return reply_error(call, "InvalidParameter", "in_reply_to", "unknown transaction");
+	}
+	if (reply > 0 && (!value_fits(reply_source, entity_octets) || !value_fits(reply_sequence, seq_octets))) {
+		return reply_error(call, "InvalidParameter", "in_reply_to", "transaction does not fit the entity width");
+	}
+	for (i = 0; i < FDSD_SLOTS; i++) {
+		if (!queue[i].used) {
+			slot = &queue[i];
+			break;
+		}
+	}
+	if (slot == NULL) {
+		return reply_error(call, "Busy", NULL, "transfer queue is full");
+	}
+	memset(slot, 0, sizeof(*slot));
+	slot->used = true;
+	slot->id = next_id++;
+	slot->class = class;
+	slot->dest_entity = (uint64_t)entity_arg;
+	slot->file_fd = -1;
+	slot->message_pending = 1;
+	slot->message_len = octets_len;
+	slot->message_reply = reply > 0;
+	slot->reply_source = reply_source;
+	slot->reply_sequence = reply_sequence;
+	memcpy(slot->message_octets, octets, octets_len);
+	snprintf(slot->direction, sizeof(slot->direction), "send");
+	snprintf(slot->local_path, sizeof(slot->local_path), "%s", message_name);
+	snprintf(slot->remote_path, sizeof(slot->remote_path), "%s", message_name);
+	snprintf(slot->checksum, sizeof(slot->checksum), "modular");
+	snprintf(slot->state, sizeof(slot->state), "queued");
+	snprintf(id, sizeof(id), "%llu", (unsigned long long)slot->id);
+	rc = varlink_object_new(&out);
+	if (rc < 0) {
+		slot->used = false;
+		slot->message_pending = 0;
+		return rc;
+	}
+	varlink_object_set_string(out, "id", id);
+	rc = varlink_call_reply(call, out, 0);
+	varlink_object_unref(out);
+	schedule(CFDP_STEP_AGAIN);
 	return rc;
 }
 
@@ -1061,6 +1806,8 @@ static int on_varlink(sd_event_source *source, int fd, uint32_t revents, void *u
 	if (varlink_service_process_events(service) < 0) {
 		sd_event_exit(event, 0);
 	}
+	drain_monitors();
+	drain_users();
 	return 0;
 }
 
@@ -1112,6 +1859,45 @@ static struct transfer *find_sender2(uint64_t sequence)
 		}
 	}
 	return NULL;
+}
+
+static struct transfer *find_indicated(uint64_t source, uint64_t sequence)
+{
+	int i;
+
+	for (i = 0; i < FDSD_SLOTS; i++) {
+		if (queue[i].used && queue[i].have_meta && queue[i].meta.source == source &&
+		    queue[i].meta.sequence == sequence) {
+			return &queue[i];
+		}
+	}
+	return NULL;
+}
+
+static void remember_indication(const struct cfdp_indication_info *info, void *user)
+{
+	struct transfer *slot;
+	const char *name;
+
+	(void)user;
+	if (info == NULL) {
+		return;
+	}
+	slot = find_indicated(info->source, info->sequence);
+	if (slot == NULL) {
+		return;
+	}
+	name = cfdp_indication_name(info->type);
+	if (name != NULL) {
+		snprintf(slot->last_indication, sizeof(slot->last_indication), "%s", name);
+	}
+	slot->seen_offset = info->offset;
+	if (info->file_size != 0) {
+		slot->seen_size = info->file_size;
+	}
+	if (info->type == CFDP_IND_FAULT || info->type == CFDP_IND_TRANSACTION_FINISHED) {
+		snprintf(slot->condition, sizeof(slot->condition), "%s", cfdp_condition_name(info->condition));
+	}
 }
 
 static struct transfer *claim_receive(const struct cfdp_pdu *pdu, int class)
@@ -1202,6 +1988,9 @@ static int open_receiver2(struct transfer *slot, const struct cfdp_pdu *pdu)
 	cfg.nak_ms = nak_ms;
 	cfg.ack_limit = ack_limit;
 	cfg.nak_limit = nak_limit;
+	cfg.indications = &indications;
+	cfg.local_path = slot->local_path;
+	cfg.remote_path = slot->remote_path;
 	if (cfdp_receiver2_new(&receiver, &cfg) != 0) {
 		close(fd);
 		return -1;
@@ -1245,6 +2034,45 @@ static void apply_store_requests(struct transfer *slot, const struct cfdp_pdu *p
 	}
 }
 
+static void copy_lv(const struct cfdp_lv *name, char *dst, size_t cap)
+{
+	size_t n = 0;
+
+	if (cap == 0) {
+		return;
+	}
+	if (name != NULL && name->data != NULL && name->len > 0) {
+		n = name->len;
+		if (n >= cap) {
+			n = cap - 1u;
+		}
+		memcpy(dst, name->data, n);
+	}
+	dst[n] = '\0';
+}
+
+static void note_reserved(const struct cfdp_pdu *pdu)
+{
+	size_t i;
+
+	for (i = 0; i < pdu->tlv_count && i < CFDP_TLV_MAX; i++) {
+		if (cfdp_usermsg_classify(pdu, &pdu->tlv[i]) != CFDP_USERMSG_RESERVED) {
+			continue;
+		}
+		if (!reserved_journaled) {
+			reserved_journaled = 1;
+			log_msg(LOG_INFO, "fdsd: a reserved user message has no consumer");
+		}
+	}
+}
+
+static void offer_user_pdu(const struct cfdp_pdu *pdu, int class, const char *local_path, const char *remote_path)
+{
+	note_reserved(pdu);
+	(void)cfdp_usermsg_dispatch(&indications, &user_messages, pdu, CFDP_IND_TO_US, class, local_path,
+				    remote_path);
+}
+
 /* Metadata opens the destination file. Class 1 sends nothing. Class 2
  * answers ACK, NAK, and Finished. PDUs toward the sender update the sender.
  */
@@ -1265,6 +2093,9 @@ static void deliver_pdu(const uint8_t *buf, size_t n, uint64_t now_ms)
 		if (slot == NULL) {
 			return;
 		}
+		if (pdu.directive == CFDP_DIRECTIVE_FINISHED) {
+			offer_user_pdu(&pdu, slot->class, slot->local_path, slot->remote_path);
+		}
 		rc = cfdp_sender2_input(slot->sender2, &pdu, now_ms);
 		finish_machine(slot, rc);
 		return;
@@ -1278,6 +2109,9 @@ static void deliver_pdu(const uint8_t *buf, size_t n, uint64_t now_ms)
 		slot = find_receiver(pdu.header.source, pdu.header.sequence);
 		if (slot == NULL) {
 			return;
+		}
+		if (pdu.directive == CFDP_DIRECTIVE_EOF) {
+			offer_user_pdu(&pdu, slot->class, slot->local_path, slot->remote_path);
 		}
 		if (slot->receiver2 != NULL) {
 			rc = cfdp_receiver2_input(slot->receiver2, &pdu, now_ms);
@@ -1293,6 +2127,15 @@ static void deliver_pdu(const uint8_t *buf, size_t n, uint64_t now_ms)
 	}
 	if (pdu.header.pdu_type != CFDP_PDU_DIRECTIVE || pdu.directive != CFDP_DIRECTIVE_METADATA) {
 		return;
+	}
+	{
+		char local_name[256];
+		char remote_name[256];
+		int message_class = pdu.header.mode == CFDP_MODE_ACK ? 2 : 1;
+
+		copy_lv(&pdu.dest_name, local_name, sizeof(local_name));
+		copy_lv(&pdu.source_name, remote_name, sizeof(remote_name));
+		offer_user_pdu(&pdu, message_class, local_name, remote_name);
 	}
 	if (store_open) {
 		struct cfdp_userop op;
@@ -1350,6 +2193,7 @@ static void deliver_pdu(const uint8_t *buf, size_t n, uint64_t now_ms)
 	}
 	slot->file_fd = fd;
 	slot->receiver = receiver;
+	cfdp_receiver1_attach(receiver, &indications, pdu.header.dest, slot->local_path, slot->remote_path, 1);
 	snprintf(slot->state, sizeof(slot->state), "active");
 	{
 		struct cfdp_tx tx;
@@ -1686,6 +2530,7 @@ static int resume_sender(struct transfer *slot, const struct cfdp_persist *rec)
 		cfg.inactivity_ms = rec->inactivity_ms;
 		cfg.source_name = rel;
 		cfg.dest_name = rec->remote_path;
+		cfg.indications = &indications;
 		if (cfdp_sender1_resume(&sender, &cfg, rec->phase, rec->offset) != 0) {
 			close(fd);
 			return -1;
@@ -1715,6 +2560,7 @@ static int resume_sender(struct transfer *slot, const struct cfdp_persist *rec)
 		cfg.ack_limit = rec->ack_limit;
 		cfg.source_name = rel;
 		cfg.dest_name = rec->remote_path;
+		cfg.indications = &indications;
 		if (cfdp_sender2_resume(&sender, &cfg, rec->phase, rec->offset, rec->eof_acked) != 0) {
 			close(fd);
 			return -1;
@@ -1744,6 +2590,7 @@ static int resume_receiver(struct transfer *slot, const struct cfdp_persist *rec
 			close(fd);
 			return -1;
 		}
+		cfdp_receiver1_attach(receiver, &indications, rec->dest, rec->local_path, rec->remote_path, 0);
 		slot->receiver = receiver;
 	} else {
 		struct cfdp_receiver2_cfg cfg;
@@ -1772,6 +2619,10 @@ static int resume_receiver(struct transfer *slot, const struct cfdp_persist *rec
 		cfg.nak_ms = rec->nak_ms;
 		cfg.ack_limit = rec->ack_limit;
 		cfg.nak_limit = rec->nak_limit;
+		cfg.indications = &indications;
+		cfg.local_path = rec->local_path;
+		cfg.remote_path = rec->remote_path;
+		cfg.resume = 1;
 		if (cfdp_receiver2_new(&receiver, &cfg) != 0 ||
 		    cfdp_receiver2_restore(receiver, rec->gaps, rec->gap_n, rec->eof_seen, rec->finished_sent,
 					   rec->expected_sum) != 0) {
@@ -1880,6 +2731,13 @@ int main(void)
 	}
 	load_sequence();
 	load_auth_group();
+	cfdp_indications_init(&indications);
+	cfdp_monitors_init(&watch_monitors);
+	cfdp_user_messages_init(&user_messages);
+	cfdp_indications_attach_monitors(&indications, &watch_monitors);
+	if (cfdp_indications_add(&indications, remember_indication, NULL) != 0) {
+		log_msg(LOG_ERR, "fdsd: cannot register the indication subscriber");
+	}
 	if (load_config() != 0) {
 		free(interface);
 		shutdown_daemon();
@@ -1910,6 +2768,9 @@ int main(void)
 					   "StartTransfer", method_start, NULL,
 					   "Cancel", method_cancel, NULL,
 					   "ListDirectory", method_list_directory, NULL,
+					   "Monitor", method_monitor, NULL,
+					   "SubscribeUserMessages", method_subscribe_users, NULL,
+					   "SendUserMessage", method_send_user, NULL,
 					   NULL);
 	free(interface);
 	if (rc < 0) {

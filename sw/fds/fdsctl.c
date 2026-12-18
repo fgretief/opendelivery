@@ -24,6 +24,7 @@
 
 #include "cfdp/config.h"
 #include "cfdp/features.h"
+#include "cfdp/indicate.h"
 
 #include <varlink.h>
 
@@ -139,6 +140,67 @@ static int require_value(int argc, char **argv, int *index, const char **value)
 	return 0;
 }
 
+static int command_tell(int argc, char **argv)
+{
+	const char *octets = NULL;
+	const char *reply = "";
+	int64_t class = 1;
+	int64_t entity = -1;
+	int have_entity = 0;
+	VarlinkObject *parameters = NULL;
+	int i;
+	int rc;
+
+	for (i = 0; i < argc; i++) {
+		const char *value = NULL;
+
+		if (strcmp(argv[i], "--entity") == 0) {
+			char *end = NULL;
+
+			if (require_value(argc, argv, &i, &value) != 0) {
+				return 1;
+			}
+			errno = 0;
+			entity = strtoll(value, &end, 10);
+			if (end == value || *end != '\0' || errno != 0 || entity < 0) {
+				fprintf(stderr, "fdsctl: entity must be a number\n");
+				return 1;
+			}
+			have_entity = 1;
+		} else if (strcmp(argv[i], "--octets") == 0) {
+			if (require_value(argc, argv, &i, &octets) != 0) {
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--class") == 0) {
+			if (require_value(argc, argv, &i, &value) != 0) {
+				return 1;
+			}
+			class = strtoll(value, NULL, 10);
+		} else if (strcmp(argv[i], "--in-reply-to") == 0) {
+			if (require_value(argc, argv, &i, &reply) != 0) {
+				return 1;
+			}
+		} else {
+			fprintf(stderr, "fdsctl: unknown option %s\n", argv[i]);
+			return 1;
+		}
+	}
+	if (!have_entity || octets == NULL || octets[0] == '\0') {
+		fprintf(stderr, "fdsctl: --entity and --octets are required\n");
+		return 1;
+	}
+	if (varlink_object_new(&parameters) < 0) {
+		return 1;
+	}
+	varlink_object_set_int(parameters, "entity", entity);
+	varlink_object_set_string(parameters, "octets", octets);
+	varlink_object_set_int(parameters, "class", class);
+	varlink_object_set_string(parameters, "in_reply_to", reply);
+	rc = call_method("SendUserMessage", parameters);
+	varlink_object_unref(parameters);
+	return rc;
+}
+
 static int command_transfer(int argc, char **argv, const char *direction)
 {
 	const char *local_path = NULL;
@@ -224,6 +286,9 @@ static void usage(void)
 		"  send --local PATH --remote NAME [--entity ID] [--class N] [--checksum KIND]\n"
 		"  receive --local PATH --remote NAME [--class N] [--checksum KIND]\n"
 		"  cancel ID\n"
+		"  monitor [--type NAME]... [--reserved]\n"
+		"  messages [--prefix HEX] [--reserved]\n"
+		"  tell --entity ID --octets HEX [--class N] [--in-reply-to ID]\n"
 		"  list-directory PATH\n"
 		"  peers [show ENTITY | add --entity ID --transport NAME --address HOST:PORT | remove ENTITY]\n"
 		"  transports [show NAME | add --name NAME --kind KIND --bind ADDR | remove NAME]\n");
@@ -834,6 +899,280 @@ static int command_transports(int argc, char **argv)
 	return 1;
 }
 
+static const char *reply_string(VarlinkObject *object, const char *field)
+{
+	const char *value = NULL;
+
+	if (object == NULL || varlink_object_get_string(object, field, &value) < 0 || value == NULL) {
+		return "";
+	}
+	return value;
+}
+
+struct stream_reply {
+	int stop;
+	char *error;
+};
+
+static void print_indication(VarlinkObject *parameters)
+{
+	VarlinkObject *indication = NULL;
+	int64_t class = 0;
+	int64_t offset = 0;
+	int64_t file_size = 0;
+	bool success = false;
+	char *text = NULL;
+
+	if (json_output) {
+		if (parameters != NULL && varlink_object_to_json(parameters, &text) >= 0 && text != NULL) {
+			printf("%s\n", text);
+			free(text);
+		}
+		return;
+	}
+	if (parameters == NULL || varlink_object_get_object(parameters, "indication", &indication) < 0 ||
+	    indication == NULL) {
+		return;
+	}
+	varlink_object_get_int(indication, "class", &class);
+	varlink_object_get_int(indication, "offset", &offset);
+	varlink_object_get_int(indication, "file_size", &file_size);
+	varlink_object_get_bool(indication, "success", &success);
+	printf("type=%s id=%s direction=%s class=%lld offset=%lld file_size=%lld condition=%s "
+	       "success=%s carrier=%s octets=%s local_path=%s remote_path=%s\n",
+	       reply_string(indication, "type"), reply_string(indication, "id"),
+	       reply_string(indication, "direction"), (long long)class, (long long)offset,
+	       (long long)file_size, reply_string(indication, "condition"), success ? "true" : "false",
+	       reply_string(indication, "carrier"), reply_string(indication, "octets"),
+	       reply_string(indication, "local_path"), reply_string(indication, "remote_path"));
+	fflush(stdout);
+}
+
+static long on_monitor(VarlinkConnection *connection, const char *error, VarlinkObject *parameters,
+		       uint64_t flags, void *userdata)
+{
+	struct stream_reply *reply = userdata;
+
+	(void)connection;
+	if (error != NULL) {
+		reply->error = strdup(error);
+		reply->stop = 1;
+		return 0;
+	}
+	print_indication(parameters);
+	if ((flags & VARLINK_REPLY_CONTINUES) == 0) {
+		reply->stop = 1;
+	}
+	return 0;
+}
+
+static void print_user(VarlinkObject *parameters)
+{
+	VarlinkObject *message = NULL;
+	int64_t entity = 0;
+	char *text = NULL;
+
+	if (json_output) {
+		if (parameters != NULL && varlink_object_to_json(parameters, &text) >= 0 && text != NULL) {
+			printf("%s\n", text);
+			free(text);
+		}
+		return;
+	}
+	if (parameters == NULL || varlink_object_get_object(parameters, "message", &message) < 0 ||
+	    message == NULL) {
+		return;
+	}
+	varlink_object_get_int(message, "entity", &entity);
+	printf("id=%s entity=%lld direction=%s carrier=%s octets=%s\n", reply_string(message, "id"),
+	       (long long)entity, reply_string(message, "direction"), reply_string(message, "carrier"),
+	       reply_string(message, "octets"));
+	fflush(stdout);
+}
+
+static long on_messages(VarlinkConnection *connection, const char *error, VarlinkObject *parameters,
+			uint64_t flags, void *userdata)
+{
+	struct stream_reply *reply = userdata;
+
+	(void)connection;
+	if (error != NULL) {
+		fprintf(stderr, "fdsctl: %s\n", error);
+		reply->stop = 1;
+		return 0;
+	}
+	print_user(parameters);
+	if ((flags & VARLINK_REPLY_CONTINUES) == 0) {
+		reply->stop = 1;
+	}
+	return 0;
+}
+
+static int command_messages(int argc, char **argv)
+{
+	const char *prefix = "";
+	VarlinkConnection *connection = NULL;
+	VarlinkObject *parameters = NULL;
+	struct stream_reply reply = {0};
+	char qualified[128];
+	int reserved = 0;
+	int i;
+	int rc = 1;
+
+	for (i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "--reserved") == 0) {
+			reserved = 1;
+			continue;
+		}
+		if (strcmp(argv[i], "--prefix") != 0) {
+			fprintf(stderr, "fdsctl: unknown option %s\n", argv[i]);
+			return 1;
+		}
+		if (require_value(argc, argv, &i, &prefix) != 0) {
+			return 1;
+		}
+	}
+	if (varlink_object_new(&parameters) < 0) {
+		return 1;
+	}
+	varlink_object_set_string(parameters, "prefix", prefix);
+	varlink_object_set_bool(parameters, "reserved", reserved ? true : false);
+	snprintf(qualified, sizeof(qualified), "%s.SubscribeUserMessages", FDSD_INTERFACE);
+	if (varlink_connection_new(&connection, address) < 0) {
+		fprintf(stderr, "fdsctl: cannot connect to %s\n", address);
+		varlink_object_unref(parameters);
+		return 1;
+	}
+	if (varlink_connection_call(connection, qualified, parameters, VARLINK_CALL_MORE, on_messages, &reply) <
+	    0) {
+		fprintf(stderr, "fdsctl: call rejected\n");
+		varlink_object_unref(parameters);
+		varlink_connection_free(connection);
+		return 1;
+	}
+	while (!reply.stop) {
+		struct pollfd pfd = {
+			.fd = varlink_connection_get_fd(connection),
+			.events = varlink_connection_get_events(connection),
+		};
+		int waited;
+
+		waited = poll(&pfd, 1, -1);
+		if (waited < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			fprintf(stderr, "fdsctl: no reply\n");
+			break;
+		}
+		if (varlink_connection_process_events(connection) < 0) {
+			fprintf(stderr, "fdsctl: no reply\n");
+			break;
+		}
+		rc = 0;
+	}
+	varlink_object_unref(parameters);
+	varlink_connection_free(connection);
+	return rc;
+}
+
+static int command_monitor(int argc, char **argv)
+{
+	const char *types[CFDP_IND_COUNT];
+	size_t ntypes = 0;
+	VarlinkConnection *connection = NULL;
+	VarlinkObject *parameters = NULL;
+	VarlinkArray *list = NULL;
+	struct stream_reply reply = {0};
+	char qualified[128];
+	int reserved = 0;
+	int i;
+	int rc = 1;
+
+	for (i = 0; i < argc; i++) {
+		const char *value = NULL;
+
+		if (strcmp(argv[i], "--reserved") == 0) {
+			reserved = 1;
+			continue;
+		}
+		if (strcmp(argv[i], "--type") != 0) {
+			fprintf(stderr, "fdsctl: unknown option %s\n", argv[i]);
+			return 1;
+		}
+		if (require_value(argc, argv, &i, &value) != 0) {
+			return 1;
+		}
+		if (cfdp_indication_parse(value) < 0) {
+			fprintf(stderr, "fdsctl: unknown indication %s\n", value);
+			return 1;
+		}
+		if (ntypes >= CFDP_IND_COUNT) {
+			fprintf(stderr, "fdsctl: too many types\n");
+			return 1;
+		}
+		types[ntypes++] = value;
+	}
+	if (varlink_object_new(&parameters) < 0) {
+		return 1;
+	}
+	if (varlink_array_new(&list) < 0) {
+		varlink_object_unref(parameters);
+		return 1;
+	}
+	for (i = 0; i < (int)ntypes; i++) {
+		if (varlink_array_append_string(list, types[i]) < 0) {
+			varlink_array_unref(list);
+			varlink_object_unref(parameters);
+			return 1;
+		}
+	}
+	varlink_object_set_array(parameters, "types", list);
+	varlink_object_set_bool(parameters, "reserved", reserved ? true : false);
+	varlink_array_unref(list);
+	snprintf(qualified, sizeof(qualified), "%s.Monitor", FDSD_INTERFACE);
+	if (varlink_connection_new(&connection, address) < 0) {
+		fprintf(stderr, "fdsctl: cannot connect to %s\n", address);
+		varlink_object_unref(parameters);
+		return 1;
+	}
+	if (varlink_connection_call(connection, qualified, parameters, VARLINK_CALL_MORE, on_monitor,
+				    &reply) < 0) {
+		fprintf(stderr, "fdsctl: call rejected\n");
+		varlink_object_unref(parameters);
+		varlink_connection_free(connection);
+		return 1;
+	}
+	while (!reply.stop) {
+		struct pollfd pfd = {
+			.fd = varlink_connection_get_fd(connection),
+			.events = varlink_connection_get_events(connection),
+		};
+		int waited;
+
+		waited = poll(&pfd, 1, -1);
+		if (waited < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			fprintf(stderr, "fdsctl: no reply\n");
+			break;
+		}
+		if (varlink_connection_process_events(connection, pfd.revents) < 0) {
+			break;
+		}
+	}
+	if (reply.error != NULL) {
+		fprintf(stderr, "fdsctl: %s\n", reply.error);
+	} else {
+		rc = 0;
+	}
+	free(reply.error);
+	varlink_object_unref(parameters);
+	varlink_connection_free(connection);
+	return rc;
+}
+
 static int command_version(void)
 {
 	if (json_output) {
@@ -875,6 +1214,15 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[i], "list") == 0) {
 		return call_method("ListTransfers", NULL);
+	}
+	if (strcmp(argv[i], "monitor") == 0) {
+		return command_monitor(argc - i - 1, argv + i + 1);
+	}
+	if (strcmp(argv[i], "messages") == 0) {
+		return command_messages(argc - i - 1, argv + i + 1);
+	}
+	if (strcmp(argv[i], "tell") == 0) {
+		return command_tell(argc - i - 1, argv + i + 1);
 	}
 	if (strcmp(argv[i], "send") == 0) {
 		return command_transfer(argc - i - 1, argv + i + 1, "send");

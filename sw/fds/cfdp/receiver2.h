@@ -30,6 +30,10 @@ struct cfdp_receiver2_cfg {
 	uint32_t nak_ms;
 	unsigned ack_limit;
 	unsigned nak_limit;
+	struct cfdp_indications *indications; /* NULL leaves the step result unchanged */
+	const char *local_path;
+	const char *remote_path;
+	int resume; /* 1 skips transaction and metadata-recv */
 };
 
 int cfdp_receiver2_new(struct cfdp_receiver2 **out, const struct cfdp_receiver2_cfg *cfg);

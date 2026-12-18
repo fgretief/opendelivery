@@ -110,6 +110,8 @@ add_library(cfdp STATIC
     cfdp/persist.c
     cfdp/config.c
     cfdp/userop.c
+    cfdp/indicate.c
+    cfdp/usermsg.c
     ${CFDP_TRANSPORT_SOURCES}
 )
 target_include_directories(cfdp PUBLIC
@@ -153,6 +155,11 @@ if(BUILD_TESTING)
         SOURCES tests/test_codec.c
         LIBS cfdp_codec
     )
+    # No socket and no daemon. The list is the two sources below.
+    fds_add_unit_test(cfdp_indicate_test "cfdp indication tests passed"
+        SOURCES tests/test_indicate.c cfdp/indicate.c
+    )
+    target_include_directories(cfdp_indicate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     fds_add_unit_test(cfdp_sender_test "cfdp sender tests passed"
         SOURCES tests/test_sender1.c
         LIBS cfdp
@@ -163,6 +170,18 @@ if(BUILD_TESTING)
     )
     fds_add_unit_test(cfdp_class2_test "cfdp class 2 tests passed"
         SOURCES tests/test_class2.c
+        LIBS cfdp
+    )
+    fds_add_unit_test(cfdp_raise_test "cfdp indication raise tests passed"
+        SOURCES tests/test_raise.c
+        LIBS cfdp
+    )
+    fds_add_unit_test(cfdp_usermsg_test "cfdp user message tests passed"
+        SOURCES tests/test_usermsg.c
+        LIBS cfdp
+    )
+    fds_add_unit_test(cfdp_tell_test "cfdp user message send tests passed"
+        SOURCES tests/test_tell.c
         LIBS cfdp
     )
     fds_add_unit_test(cfdp_receiver_test "cfdp receiver tests passed"
