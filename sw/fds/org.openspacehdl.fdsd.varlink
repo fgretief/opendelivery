@@ -1,0 +1,39 @@
+interface org.openspacehdl.fdsd
+
+type Transfer (
+	id: string,
+	direction: string,
+	local_path: string,
+	remote_path: string,
+	class: int,
+	checksum: string,
+	state: string
+)
+
+method GetStatus() -> (
+	driver_present: bool,
+	driver_abi: int,
+	queued: int,
+	features: string
+)
+
+method ListTransfers() -> (transfers: []Transfer)
+
+method StartTransfer(
+	local_path: string,
+	remote_path: string,
+	direction: string,
+	class: int,
+	checksum: string,
+	entity: int
+) -> (id: string)
+
+method Cancel(id: string) -> ()
+
+method ListDirectory(remote_path: string) -> (names: []string)
+
+error InvalidParameter (field: string, reason: string)
+error NotFound (id: string)
+error Busy (reason: string)
+error NotImplemented (method: string)
+error Io (reason: string)

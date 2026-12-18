@@ -1,0 +1,8 @@
+hdl/odl_pkg/src/odl_regs_pkg.vhd
+hdl/odl_pkg/src/odl_pkg.vhd
+hdl/odl_checksum/src/odl_checksum.vhd
+hdl/odl_pdu/src/odl_pdu.vhd
+hdl/odl_send/src/odl_send.vhd
+hdl/odl_crc/src/odl_crc.vhd
+hdl/odl_mib/src/odl_mib.vhd
+hdl/odl_core/src/odl_core.vhd

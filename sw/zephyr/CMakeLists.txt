@@ -1,0 +1,5 @@
+if(CONFIG_FDS)
+  zephyr_library()
+  zephyr_library_sources(drivers/fds.c)
+  zephyr_include_directories(include)
+endif()

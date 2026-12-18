@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+# Register map of odl_mib. tools/regmap.py generates the VHDL package, the register-map
+# page, and sw/odl_regs.h from this file.
+id: 0x0D110001
+registers:
+  - name: ID
+    offset: 0x000
+    description: Identification of this register map.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RO
+        reset: 0x0D110001
+        description: OpenDelivery register map, version 1.
+
+  - name: CTRL
+    offset: 0x004
+    description: Start and cancel commands. Both bits read as zero.
+    fields:
+      - name: START
+        bits: "0"
+        access: W1
+        reset: 0
+        description: Pulse start when the session is idle. Ignored while busy.
+      - name: CANCEL
+        bits: "1"
+        access: W1
+        reset: 0
+        description: Pulse cancel for one clock.
+
+  - name: STATUS
+    offset: 0x008
+    description: Live session status and the condition latched at the last completion.
+    fields:
+      - name: BUSY
+        bits: "0"
+        access: RO
+        description: Session is open.
+      - name: CONDITION
+        bits: "7:4"
+        access: RO
+        description: Live condition code.
+      - name: LAST
+        bits: "11:8"
+        access: RO
+        description: Condition latched when the session completed or was cancelled.
+
+  - name: PROGRESS_LO
+    offset: 0x00C
+    description: Live progress, octets 31 to 0.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RO
+        description: Low half of the progress input.
+
+  - name: PROGRESS_HI
+    offset: 0x010
+    description: Live progress, octets 63 to 32.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RO
+        description: High half of the progress input.
+
+  - name: SEQ_LO
+    offset: 0x014
+    description: Sequence number, octets 31 to 0. Writable only while idle. Replaced by the next sequence when the session completes.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: Low half of the sequence number.
+
+  - name: SEQ_HI
+    offset: 0x018
+    description: Sequence number, octets 63 to 32. Writable only while idle.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: High half of the sequence number.
+
+  - name: SOURCE_LO
+    offset: 0x01C
+    description: Source entity ID, octets 31 to 0. Writable only while idle.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: Low half of the source entity ID.
+
+  - name: SOURCE_HI
+    offset: 0x020
+    description: Source entity ID, octets 63 to 32. Writable only while idle.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: High half of the source entity ID.
+
+  - name: DEST_LO
+    offset: 0x024
+    description: Destination entity ID, octets 31 to 0. A write during a transaction takes effect at the next start.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: Low half of the destination entity ID.
+
+  - name: DEST_HI
+    offset: 0x028
+    description: Destination entity ID, octets 63 to 32. A write during a transaction takes effect at the next start.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: High half of the destination entity ID.
+
+  - name: SIZE_LO
+    offset: 0x02C
+    description: File size, octets 31 to 0. A write during a transaction takes effect at the next start.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: Low half of the file size.
+
+  - name: SIZE_HI
+    offset: 0x030
+    description: File size, octets 63 to 32. A write during a transaction takes effect at the next start.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: High half of the file size.
+
+  - name: CFG
+    offset: 0x034
+    description: Checksum type, unbounded bit, and the two name lengths. A write during a transaction takes effect at the next start.
+    fields:
+      - name: TYPE
+        bits: "3:0"
+        access: RW
+        reset: 0
+        description: Checksum type sampled at start.
+      - name: UNBOUNDED
+        bits: "8"
+        access: RW
+        reset: 0
+        description: Unbounded file. The size register is then not a limit.
+      - name: SRC_LEN
+        bits: "23:16"
+        access: RW
+        reset: 0
+        description: Source file name length. A length above NameOctets_g is refused.
+      - name: DST_LEN
+        bits: "31:24"
+        access: RW
+        reset: 0
+        description: Destination file name length. A length above NameOctets_g is refused.
+
+  - name: SEGMENT
+    offset: 0x038
+    description: Segment size in octets. A value segmentAllowed rejects for a large file with the CRC present is refused.
+    fields:
+      - name: OCTETS
+        bits: "15:0"
+        access: RW
+        reset: 8
+        description: Segment size. Power-on value 8. A reset does not reload it.
+
+  - name: LAST_SUM
+    offset: 0x03C
+    description: File checksum latched when the session completed or was cancelled.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RO
+        description: Last checksum presented with the completion pulse.
+
+  - name: COUNTS
+    offset: 0x040
+    description: PDU count and rejected-start count. Any write clears both.
+    fields:
+      - name: PDU
+        bits: "15:0"
+        access: RC
+        reset: 0
+        description: PDUs whose last beat has been accepted. Saturates at 65535.
+      - name: REJECT
+        bits: "31:16"
+        access: RC
+        reset: 0
+        description: Refused starts and refused segment or name-length writes. Saturates at 65535.
+
+  - name: GENERICS
+    offset: 0x044
+    description: Generics of this build, so software can see the widths without a side channel.
+    fields:
+      - name: DATA
+        bits: "7:0"
+        access: RO
+        description: DataOctets_g.
+      - name: ENTITY
+        bits: "11:8"
+        access: RO
+        description: EntityIdOctets_g.
+      - name: SEQ
+        bits: "15:12"
+        access: RO
+        description: SeqOctets_g.
+      - name: NAME
+        bits: "23:16"
+        access: RO
+        description: NameOctets_g.
+      - name: CRC
+        bits: "24"
+        access: RO
+        description: Crc_g. One when the PDU CRC is appended.
+
+  - name: SCRATCH
+    offset: 0x048
+    description: Bring-up scratch. A write is stored and a read returns it. Reset clears it.
+    fields:
+      - name: VALUE
+        bits: "31:0"
+        access: RW
+        reset: 0
+        description: Scratch word.
+
+windows:
+  - name: SRC_NAME
+    base: 0x080
+    stride: 4
+    count: 16
+    access: RW
+    reset: 0
+    description: Source file name, 64 octets. Word n holds octets 4n to 4n+3. A reset does not clear it.
+  - name: DST_NAME
+    base: 0x0C0
+    stride: 4
+    count: 16
+    access: RW
+    reset: 0
+    description: Destination file name, 64 octets. Word n holds octets 4n to 4n+3. A reset does not clear it.

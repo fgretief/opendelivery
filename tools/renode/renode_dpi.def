@@ -1,0 +1,10 @@
+EXPORTS
+    renodeDPIConnect
+    renodeDPIConnectInBackground
+    renodeDPIDisconnect
+    renodeDPIGetConnectionStatus
+    renodeDPITryReceive
+    renodeDPIReceive
+    renodeDPISend
+    renodeDPISendToAsync
+    renodeDPILog

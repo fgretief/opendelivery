@@ -1,0 +1,26 @@
+:name: OpenDelivery registers
+:description: Bare-metal example reads the VHDL version register and writes scratch.
+
+using sysbus
+mach create "odl"
+machine LoadPlatformDescription $ORIGIN/odl.repl
+
+$elf=$ORIGIN/build/example.elf
+sysbus LoadELF $elf
+
+sysbus.uart CreateFileBackend $ORIGIN/build/uart.txt
+
+fds SimulationContext "{0} {1} {2}"
+fds SimulationFilePathWindows $ORIGIN/run_questa.bat
+fds Connect
+
+start
+python "import time; time.sleep(2)"
+
+$ver=`sysbus GetSymbolAddress "fds_example_version"`
+$scr=`sysbus GetSymbolAddress "fds_example_scratch"`
+$st=`sysbus GetSymbolAddress "fds_example_status"`
+sysbus ReadDoubleWord $ver
+sysbus ReadDoubleWord $scr
+sysbus ReadDoubleWord $st
+quit

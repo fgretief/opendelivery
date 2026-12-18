@@ -1,0 +1,10 @@
+description: OpenDelivery File Delivery Service
+
+compatible: "opendelivery,fds"
+
+include: base.yaml
+
+properties:
+  reg:
+    required: true
+    description: MMIO window of the AXI4-Lite management port

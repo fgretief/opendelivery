@@ -1,0 +1,11 @@
+/*
+ * Management window of fds_core. The Renode repl maps the co-simulated
+ * peripheral at the same address. The parent node is the SoC bus of the board.
+ */
+&soc {
+	fds0: fds@40000000 {
+		compatible = "opendelivery,fds";
+		reg = <0x40000000 0x1000>;
+		status = "okay";
+	};
+};

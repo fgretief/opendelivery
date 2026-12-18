@@ -1,0 +1,11 @@
+[Unit]
+Description=OpenDelivery File Delivery Service socket
+
+[Socket]
+ListenStream=/run/fdsd/fdsd.varlink
+RuntimeDirectory=fdsd
+SocketGroup=fds
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

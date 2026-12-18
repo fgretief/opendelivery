@@ -1,0 +1,29 @@
+[Unit]
+Description=OpenDelivery File Delivery Service
+Documentation=file:/usr/share/fdsd/org.openspacehdl.fdsd.varlink
+Requires=fdsd.socket
+After=fdsd.socket
+
+[Service]
+Type=notify
+ExecStart=/usr/libexec/fdsd
+Environment=FDSD_INTERFACE=/usr/share/fdsd/org.openspacehdl.fdsd.varlink
+User=fdsd
+Group=fdsd
+SupplementaryGroups=fds
+StateDirectory=fdsd
+RuntimeDirectory=fdsd
+WatchdogSec=30s
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallFilter=openat2 pread pwrite recvmmsg sendmmsg mq_open mq_send
+DevicePolicy=closed
+DeviceAllow=/dev/fds rw
+DeviceAllow=/dev/mqueue rw
+
+[Install]
+WantedBy=multi-user.target

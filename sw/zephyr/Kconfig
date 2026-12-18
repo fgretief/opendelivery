@@ -1,0 +1,23 @@
+config FDS
+	bool "OpenDelivery File Delivery Service"
+	default y
+	depends on DT_HAS_OPENDELIVERY_FDS_ENABLED
+	depends on FILE_SYSTEM
+	help
+	  Driver for the OpenDelivery CFDP sender. The application passes an
+	  open file. The driver will read that file into the engine.
+
+if FDS
+
+config FDS_INIT_PRIORITY
+	int "Init priority"
+	default 80
+	help
+	  POST_KERNEL init priority. The application opens the source file
+	  after the filesystem is up.
+
+module = FDS
+module-str = fds
+source "subsys/logging/Kconfig.template.log_config"
+
+endif

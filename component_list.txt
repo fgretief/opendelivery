@@ -1,0 +1,8 @@
+# OpenDelivery modules in dependency order (compiled into the library opendelivery by run.py)
+hdl/odl_pkg
+hdl/odl_checksum
+hdl/odl_pdu
+hdl/odl_send
+hdl/odl_crc
+hdl/odl_mib
+hdl/odl_core
