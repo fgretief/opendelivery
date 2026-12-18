@@ -347,7 +347,7 @@ are zero and both flags in that octet are zero.
 | The flash reader and the serial link already exist | The core has an octet-stream file port and an octet-stream PDU port. Flash addresses and the Aurora framing are outside (D2) |
 | A dump may be longer than 4 GiB, or its length may be known only at the end of the read | Large-file flag and an unbounded mode, selected per transaction (D4) |
 | The header is defined in octets and the port is several octets wide | A width generic, with `TKeep` on a short final beat, and segments aligned so the checksum words fall on whole beats (D8) |
-| Radiation | The checksum accumulator, the offset and the sequence number are registers. The synthesis tool triplicates them with the rest of the logic. The core instantiates no RAM (D3) |
+| Radiation | The checksum accumulator, the offset and the sequence number are registers. The synthesis tool triplicates them with the rest of the logic. The core instantiates no RAM primitive. The unbounded hold is still an array of `MaxSegmentOctets_g` octets inside the session state, 32768 flip-flops at the default 4096, including in a build that never sets the unbounded bit (D3) |
 
 ## 4 Design goals
 
@@ -950,6 +950,14 @@ datagram, and a lost datagram stays lost so that CFDP can see the hole. A TCP co
 would repair the loss below CFDP and would merge PDUs into a byte stream that needs a
 second framing rule. The adopted IP binding is UDP. The UDP port and the addresses are
 mission parameters of the binding, stored with the entity table, not in `odl_core`.
+
+This design does not authenticate a PDU and does not encrypt it. CFDP over UDP, and any
+TCP or MQTT binding a deployment adds around the same PDU, is protected only by whatever
+the link already provides: a ground network the mission trusts, IPsec, or link-layer
+security. A peer that can inject or modify a datagram can start a transaction, cancel one,
+or alter a file image. The flight path is a Space Packet or an Encapsulation Packet on the
+spacecraft link, which has the same assumption: the packet layer is not an authentication
+boundary.
 
 A PDU can be larger than an Ethernet MTU, because the CFDP data field may be 65535 octets.
 The UDP binding sets its own ceiling on `SegmentOctets`: the path MTU, minus the IP header,

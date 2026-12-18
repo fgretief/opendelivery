@@ -41,7 +41,11 @@ is discarded (CFDP 4.2.5).
 
 Type 2 keeps the CRC residue before the final inversion. Each accepted octet is applied least-significant bit
 first, with the reflected polynomial `82F63B78` hex. `Checksum` is the residue inverted, so the value after
-`Start` and before any octet is zero, which is CRC-32C of an empty input.
+`Start` and before any octet is zero, which is CRC-32C of an empty input. The step is the Castagnoli
+algorithm of `Crc32_Iscsi_c` in Open Logic, written out here because `olo_base_crc` clears its register
+on `In_Last` and publishes `Out_Valid` only then. A cancel has to read the residue at a segment boundary
+and then, if the file continues, keep accumulating. At `DataOctets_g` 8 the residue is eight data-dependent
+byte steps in one clock.
 
 Type 15 and every other code leave the stored value at zero and do not consume the octets into either algorithm.
 

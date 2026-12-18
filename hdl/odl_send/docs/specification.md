@@ -28,7 +28,9 @@ command into a PDU.
 ## 3. Error conditions
 
 A keep pattern that is not a prefix of ones, a file beat that ends a committed bounded segment early, or
-a beat that would cross a segment boundary, fails an assertion. Those are producer errors.
+a beat that would cross a segment boundary, fails an assertion. Those are producer errors. The assertion
+is simulation-only. In hardware the session stays in the file-data state with `Busy` high until reset.
+No status bit reports it.
 
 ## 4. Configuration parameters
 

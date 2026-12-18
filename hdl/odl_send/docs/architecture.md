@@ -36,11 +36,21 @@ flag rises while the last beat is still on the bus.
 ## 3. Segments
 
 A bounded segment length is `min(SegmentOctets, file size - progress)` and is known before the command.
-The file port is ready only when `odl_pdu` is ready for file octets. The last beat of the file is marked
-`S_Seg_Last` and `S_Seg_FileLast` so the checksum pads a short tail and then pulses `ChecksumValid`. EOF
-waits for that pulse when any file octet was sent. An empty file does not wait: the checksum is zero.
+The file port is ready only when `odl_pdu` is ready for file octets. The last beat of every segment is
+marked `S_Seg_Last`, which makes `odl_checksum` snapshot the octets so far. `S_Seg_FileLast` is set on
+that beat only when the segment ends the file or the segment is being closed by cancel, and that is the
+beat that pads a short modular word. EOF waits for the snapshot when any file octet was sent. A cancel
+that arrives after the segment beat has already been forwarded, while the PDU is still leaving, finds
+that snapshot already stored. An empty file does not wait: the checksum is zero.
 
 An unbounded segment is filled from the file port until `SegmentOctets` or `TLast`. Those octets are the
 hold that lets the header carry the data field length. The hold is then drained into the segment stream.
-A cancel while the hold is not empty still emits it, so octets already taken from the file port are not
-dropped, and then emits EOF cancel.
+Fill and drain do not overlap, so an unbounded transaction moves one octet per two clocks while both
+sides are ready. A cancel while the hold is not empty still emits it, so octets already taken from the
+file port are not dropped, and then emits EOF cancel.
+
+The hold is `Buf` in the session state, `MaxSegmentOctets_g` octets, elaborated for every build. The
+default 4096 is 32768 flip-flops, and the same generic refuses a larger segment on a bounded transaction
+as well. The array is copied with the rest of the state record, so a synthesis tool keeps it in
+flip-flops. The core instantiates no RAM primitive. A bounded flight build that never sets the unbounded
+bit still pays for the hold.

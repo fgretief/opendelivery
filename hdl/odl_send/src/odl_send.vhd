@@ -628,9 +628,16 @@ begin
                 S_Seg_Data  <= S_File_Data;
                 S_Seg_Keep  <= S_File_Keep;
 
-                if keepCount(S_File_Keep) >= r.SegLeft and (r.EndFile = '1' or r.CancelPend = '1' or Cancel = '1') then
-                    S_Seg_Last     <= '1';
-                    S_Seg_FileLast <= '1';
+                -- Every segment ends with Last, so the checksum block snapshots the octets
+                -- already forwarded. FileLast is only the file tail or a cancel: that is
+                -- what pads a short modular word. A cancel that arrives after this beat,
+                -- while the PDU CRC is still leaving, then finds the snapshot in PhSum.
+                if keepCount(S_File_Keep) >= r.SegLeft then
+                    S_Seg_Last <= '1';
+
+                    if r.EndFile = '1' or r.CancelPend = '1' or Cancel = '1' then
+                        S_Seg_FileLast <= '1';
+                    end if;
                 end if;
             end if;
         end if;
@@ -651,9 +658,12 @@ begin
                 end if;
             end loop;
 
-            if r.BufIndex + Beat_v = r.BufCount and (r.EndFile = '1' or r.CancelPend = '1') then
-                S_Seg_Last     <= '1';
-                S_Seg_FileLast <= '1';
+            if r.BufIndex + Beat_v = r.BufCount then
+                S_Seg_Last <= '1';
+
+                if r.EndFile = '1' or r.CancelPend = '1' then
+                    S_Seg_FileLast <= '1';
+                end if;
             end if;
         end if;
 

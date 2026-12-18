@@ -8,7 +8,7 @@
 
 def configure(lib):
     tb = lib.test_bench("odl_send_tb")
-    for name, width in (("d1", 1), ("d4", 4)):
+    for name, width in (("d1", 1), ("d2", 2), ("d4", 4), ("d8", 8)):
         tb.add_config(
             name=name,
             generics={

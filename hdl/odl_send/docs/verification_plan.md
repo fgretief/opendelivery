@@ -10,8 +10,9 @@ is also compared with the architecture example.
 
 - Harness `odl_send_th`: clock, reset, `odl_send`, `odl_pdu`, `odl_checksum`, and the UVVM engine.
 - Testbench `odl_send_tb`. The file master is a procedure. UVVM `check_value` compares captured octets.
-- Configurations: 1-octet beats and 4-octet beats. Segment size 8. Entity IDs and the sequence number are
-  one octet. The CRC generic is false.
+- Configurations: 1, 2, 4 and 8-octet beats. Segment size 8. Entity IDs and the sequence number are
+  one octet. The CRC generic is false. The 8-octet run is the one where a segment is a single beat, so
+  `test_cancel_mid` cancels after that beat has been forwarded and before EOF.
 - Simulator: GHDL, VHDL-2008, through `python run.py "*odl_send*"`.
 
 ## 3. Test cases

@@ -6,9 +6,11 @@ the blocks inside `odl_core`. Expected PDUs come from `buildHeader`, `buildMetad
 PDU model. The receiver that puts file octets back at their offsets is in the bench.
 
 - Harness `odl_core_th`: clock, reset, the DUT, and the UVVM engine.
-- Configurations: 1-octet and 4-octet beats with the modular checksum, 4-octet beats with
-  CRC-32C, and 4-octet beats with the Telecommand CRC appended. Entity IDs and the sequence
-  number are one octet. Names are 8 octets wide. The segment buffer holds 16.
+- Configurations: 1, 2, 4 and 8-octet beats with the modular checksum, 4-octet beats with
+  CRC-32C, and 4-octet and 8-octet beats with the Telecommand CRC appended. Entity IDs and the
+  sequence number are one octet. Names are 8 octets wide. The segment buffer holds 16. The
+  8-octet CRC run is the cancel that arrives after the only segment beat and before the PDU
+  has finished.
 - Simulator: GHDL, VHDL-2008, through `python run.py "*odl_core*"`.
 
 | Test | Check |

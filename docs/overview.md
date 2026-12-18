@@ -50,8 +50,10 @@ and EOF, with the checksum computed as the octets pass.
 The same sender serves a slower host. Linux, Zephyr, FreeRTOS, and a bare-metal image
 differ in where the octets come from. A Linux file and a small embedded table are still
 one octet stream into the same core, still Class 1, still one transaction at a time. The
-embedded drivers are specified in the architecture. They are not in this release. The Linux
-service in this release is `fdsd`, in `sw/fds`. It does not yet start the core.
+embedded drivers are specified in the architecture. `sw/freertos`, `sw/zephyr` and `sw/no-os`
+are in the tree and are work in progress: they touch the scratch register and do not yet feed
+the file port. The Linux service in this release is `fdsd`, in `sw/fds`. It does not yet start
+the core.
 
 A full Class 2 entity, an upload written at a PDU offset, a directory listing, and a
 remote put are software beside the core. The FPGA sender does not keep the file and does

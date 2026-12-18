@@ -2,8 +2,8 @@
 
 ## 1. Test results
 
-Run on 2026-12-17 with GHDL 6.0.0 (mcode) and VUnit 4.7.1: `python run.py "*odl_send*"`.
-Each test ran at two configurations: 1-octet beats and 4-octet beats. The segment size is 8 octets.
+Run on 2026-12-18 with GHDL 6.0.0 (mcode) and VUnit 5.0.0.dev16: `python run.py "*odl_send*"`.
+Each test ran at 1, 2, 4 and 8-octet beats. The segment size is 8 octets.
 Entity IDs and the sequence number are one octet. The CRC generic is false.
 
 | Test ID | Result |
@@ -17,7 +17,7 @@ Entity IDs and the sequence number are one octet. The CRC generic is false.
 
 ## 2. Summary
 
-All 12 runs pass. Requirements SEND-01 to SEND-08 are verified. The harness instantiates `odl_pdu` and
+All 24 runs pass. Requirements SEND-01 to SEND-08 are verified. The harness instantiates `odl_pdu` and
 `odl_checksum`, and the bench compares the PDU stream with `buildHeader`, `buildMetadata`, `buildFileData`
 and `buildEof`.
 
@@ -29,3 +29,4 @@ The same octets with the unbounded bit set use a zero Metadata size, the large-f
 of 15. Cancel on the cycle after start emits no PDU, pulses `Done` with condition `1111`, and still
 consumes the sequence number. Cancel after Metadata keeps the first 8-octet segment and finishes with
 EOF cancel, checksum `0406080a` hex and size 8. The remaining 7 octets are not read.
+At 8 octets that segment is one beat, so the cancel lands after the beat has been forwarded.

@@ -117,6 +117,7 @@ architecture rtl of odl_core is
     signal SegValid      : std_logic;
     signal SegReadyPdu   : std_logic;
     signal SegReadySum   : std_logic;
+    signal SegReady      : std_logic;
     signal SegLast       : std_logic;
     signal SegFileLast   : std_logic;
     signal BodyData      : std_logic_vector(8 * DataOctets_g - 1 downto 0);
@@ -127,6 +128,7 @@ architecture rtl of odl_core is
     signal BodyUser      : std_logic_vector(PduUserWidth_c - 1 downto 0);
     signal PduValid      : std_logic;
     signal PduLast       : std_logic;
+    signal PduAccepted   : std_logic;
     signal PduUser       : std_logic_vector(PduUserWidth_c - 1 downto 0);
 
 begin
@@ -149,6 +151,8 @@ begin
 
     -- The session presents a segment beat only while the builder is ready. The checksum
     -- watches that same beat and does not stall it.
+    SegReady    <= SegReadyPdu and SegReadySum;
+    PduAccepted <= PduValid and M_Pdu_Ready and PduLast;
     i_mib : entity work.odl_mib
         generic map (
             DataOctets_g     => DataOctets_g,
@@ -182,7 +186,7 @@ begin
             Busy              => Busy,
             Done              => Done,
             BadStart          => BadStart,
-            PduLast           => PduValid and M_Pdu_Ready and PduLast,
+            PduLast           => PduAccepted,
             Condition         => Condition,
             Progress          => Progress,
             SeqNext           => SeqNext,
@@ -261,7 +265,7 @@ begin
             S_Seg_Data         => SegData,
             S_Seg_Keep         => SegKeep,
             S_Seg_Valid        => SegValid,
-            S_Seg_Ready        => SegReadyPdu and SegReadySum,
+            S_Seg_Ready        => SegReady,
             S_Seg_Last         => SegLast,
             S_Seg_FileLast     => SegFileLast,
             M_Pdu_Valid        => PduValid,
