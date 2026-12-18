@@ -14,7 +14,7 @@ from the VHDL register map.
 Copy `fds.h` and `fds.c` into the firmware and add the FreeRTOS include path.
 The port needs FreeRTOS 10 or newer and `configSUPPORT_STATIC_ALLOCATION` set
 to 1. The mutex is stored inside `struct fds`, so the driver does not call the
-heap. This driver is MIT. The VHDL is the Apache License 2.0 with the Solderpad
+heap. This driver is Apache-2.0. The VHDL is the Apache License 2.0 with the Solderpad
 Hardware License v2.1.
 
 ```c

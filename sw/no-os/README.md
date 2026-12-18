@@ -12,7 +12,7 @@ load and store one word at a byte offset from that base. The offsets are
 
 Copy `fds.h` and `fds.c` into the firmware. The sources need a freestanding C99
 compiler (`stdint.h` and `stddef.h` only). The caller serializes `fds_init`,
-`fds_set_source`, and the future read loop. This driver is MIT. The VHDL is
+`fds_set_source`, and the future read loop. This driver is Apache-2.0. The VHDL is
 the Apache License 2.0 with the Solderpad Hardware License v2.1.
 
 ```c
